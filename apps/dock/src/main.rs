@@ -13,6 +13,7 @@
 
 mod accessories;
 mod alerts;
+mod alt_tab;
 mod app;
 mod appearance;
 mod assets;
@@ -32,6 +33,7 @@ mod menubar;
 mod moments;
 mod multi_window_view;
 mod overlays;
+mod project_bar;
 mod recovery;
 mod scene;
 mod shell_work;

@@ -44,6 +44,8 @@ pub struct Look {
 
 static CHOICE: AtomicU8 = AtomicU8::new(Appearance::Auto as u8);
 static DOCK_GLASS_A: AtomicBool = AtomicBool::new(false);
+static DOCK_FILO: AtomicBool = AtomicBool::new(false);
+static DOCK_PROYECTOS: AtomicBool = AtomicBool::new(false);
 /// The menu bar's own theme, or `SAME` for the dock's.
 static MENU_BAR_CHOICE: AtomicU8 = AtomicU8::new(SAME);
 /// Stored for "the menu bar takes the dock's theme": no theme has this value.
@@ -55,6 +57,18 @@ pub fn set(choice: Appearance) {
 
 pub fn set_dock_style(style: DockStyle) {
     DOCK_GLASS_A.store(style == DockStyle::A, Ordering::Relaxed);
+    DOCK_FILO.store(style == DockStyle::Filo, Ordering::Relaxed);
+    DOCK_PROYECTOS.store(style == DockStyle::Proyectos, Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn is_filo() -> bool {
+    DOCK_FILO.load(Ordering::Relaxed)
+}
+
+#[must_use]
+pub fn is_proyectos() -> bool {
+    DOCK_PROYECTOS.load(Ordering::Relaxed)
 }
 
 /// The menu bar's own theme; `None` gives it the dock's.

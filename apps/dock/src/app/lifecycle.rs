@@ -207,6 +207,8 @@ pub fn run() -> Result<()> {
         crate::appearance::set(config.appearance);
         crate::appearance::set_dock_style(config.dock_style);
         crate::appearance::set_menu_bar(config.menu_bar_appearance);
+        crate::alt_tab::start_hook(visual);
+        crate::project_bar::start();
         let roster = roster_from(&config);
         let auto_hide = config.auto_hide;
         let slide_omega = config.dock_auto_hide_speed.omega();
@@ -275,6 +277,7 @@ pub fn run() -> Result<()> {
             hovered: None,
             preview_candidate: None,
             preview: None,
+            alt_tab: None,
             group_view: None,
             group_was_open: None,
             ghost: None,
@@ -542,6 +545,9 @@ impl App {
             let until = bounce.until.unwrap_or(LAUNCH_BOUNCE_LIMIT);
             elapsed < until
         });
+        if self.preview.as_ref().is_some_and(|p| p.is_opening()) {
+            let _ = self.preview.as_mut().map(|p| p.tick());
+        }
         self.render()?;
         Ok(restore.map(|hwnd| Outside::Activate(vec![hwnd])))
     }
@@ -612,5 +618,6 @@ impl App {
                 .is_some_and(|stage| stage.reorder.is_some())
             || !self.bounces.is_empty()
             || !self.flights.is_empty()
+            || self.preview.as_ref().is_some_and(|p| p.is_opening())
     }
 }

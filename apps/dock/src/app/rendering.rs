@@ -449,7 +449,13 @@ impl App {
         self.render()?;
         // Last: reserving space is a synchronous call to Explorer (40-60 ms
         // measured), and the dock is already on screen meanwhile.
-        let automatic = self.config.hides_automatically();
+        let automatic = self.config.hides_automatically()
+            || self.config.dock_style == muelle_config::DockStyle::Proyectos;
+        let strip = if self.config.dock_style == muelle_config::DockStyle::Proyectos {
+            0
+        } else {
+            strip
+        };
         if let Some(appbar) = &mut self.appbar {
             // Auto-hide reserves zero height. Moving the dock must never
             // change the destination monitor's work area.
@@ -472,7 +478,7 @@ impl App {
         let Some(stage) = &self.stage else {
             return Ok(());
         };
-        let visible = !self.fullscreen;
+        let visible = !self.fullscreen && self.config.dock_style != muelle_config::DockStyle::Proyectos;
         place(self.visual, &stage.window_zone, visible)?;
         // Preserve the expanded input area if the cursor is already over the
         // dock (for example, after launching an app with a dock click).

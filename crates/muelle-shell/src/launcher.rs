@@ -215,11 +215,7 @@ pub fn open_widgets() {
 /// Windows 10 has no shortcut for its volume flyout, so it opens the sound
 /// page of Settings instead.
 pub fn open_sound() {
-    if crate::system::is_windows_11() {
-        tap(&[VK_LWIN, VK_LCONTROL, VK_V]);
-    } else {
-        let _ = open("ms-settings:sound");
-    }
+    let _ = open("ms-settings:sound");
 }
 
 /// Opens the Windows Bluetooth settings page.

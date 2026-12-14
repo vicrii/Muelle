@@ -470,7 +470,7 @@ impl GroupView {
                 bounds.bottom - bounds.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            SetTimer(Some(hwnd), TIMER, 16, None);
+            SetTimer(Some(hwnd), TIMER, 6, None);
         }
         view.update()?;
         Ok(view)
@@ -653,9 +653,9 @@ impl GroupView {
                 Some(self.hwnd),
                 TIMER,
                 if moving || self.pressed.is_some() {
-                    16
+                    6
                 } else {
-                    50
+                    16
                 },
                 None,
             )

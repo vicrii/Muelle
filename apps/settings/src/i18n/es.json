@@ -7,6 +7,7 @@
   "dockStyle": "Estilo del dock",
   "dockStyleOriginal": "Original",
   "dockStyleGlassA": "Cristal A",
+  "dockStyleFilo": "Filo",
   "weatherEnabled": "Mostrar el tiempo",
   "weatherAuto": "Usar mi ubicación",
   "weatherAutoHint": "Usa la ubicación de Windows para buscar el pronóstico local.",

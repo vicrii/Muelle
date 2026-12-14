@@ -591,7 +591,13 @@ impl Popup {
             WM_TIMER if own && msg.wParam.0 == FOCUS_TIMER => {
                 // SAFETY: Read-only query.
                 let front = unsafe { GetForegroundWindow() };
-                if front != self.hwnd && self.opened.elapsed() > ARM_DELAY {
+                // Only dismiss on focus change if another window took foreground
+                // (Windows can refuse SetForegroundWindow from a NOACTIVATE dock,
+                // leaving `self.previous` in front while SetCapture handles outside clicks).
+                if front != self.hwnd
+                    && front != self.previous
+                    && self.opened.elapsed() > ARM_DELAY
+                {
                     return Handled::Close(None);
                 }
                 Handled::Yes

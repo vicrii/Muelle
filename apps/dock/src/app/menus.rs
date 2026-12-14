@@ -117,6 +117,44 @@ pub(super) fn run_outside(outside: Outside) {
             }
             menu_bar_refresh();
         }
+        Outside::AudioMenu { gfx, anchor, dark } => {
+            use muelle_shell::audio_devices;
+            let devices = audio_devices::list_output_devices();
+            const SETTINGS: u32 = u32::MAX;
+            let mut items: Vec<MenuItem> = devices
+                .iter()
+                .enumerate()
+                .map(|(index, dev)| MenuItem::Action {
+                    command: index as u32 + 1,
+                    label: dev.name.replace('&', "&&"),
+                    checked: dev.is_default,
+                    enabled: true,
+                    icon: None,
+                })
+                .collect();
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            items.push(MenuItem::action(SETTINGS, "Configuración de sonido…"));
+            let owner = main_window();
+            with_app("abrir selector de audio", |app| {
+                app.menu_open = true;
+                Ok(())
+            });
+            let chosen = menu::show_below(&gfx, owner, &items, anchor, dark);
+            with_app("cerrar selector de audio", App::after_menu);
+            if chosen == Some(SETTINGS) {
+                submit(ShellAction::Open {
+                    id: "ms-settings:sound".into(),
+                });
+            } else if let Some(dev) = chosen
+                .and_then(|command| command.checked_sub(1))
+                .and_then(|index| devices.get(index as usize))
+            {
+                let _ = audio_devices::set_default_output_device(&dev.id);
+            }
+            menu_bar_refresh();
+        }
         Outside::EndTask(target) => {
             // Captured kernel handles are Send; no HWND or PID is resolved
             // again after the menu. Never wait on an unresponsive UI thread.

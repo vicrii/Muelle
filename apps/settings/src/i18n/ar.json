@@ -7,6 +7,7 @@
   "dockStyle": "Dock style",
   "dockStyleOriginal": "Original",
   "dockStyleGlassA": "Glass A",
+  "dockStyleFilo": "Filo",
   "weatherEnabled": "Show weather",
   "weatherAuto": "Use my location",
   "weatherAutoHint": "Use Windows location to find the local forecast.",

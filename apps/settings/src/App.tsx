@@ -470,6 +470,8 @@ export function App() {
                     options={[
                       { value: "original", label: t.dockStyleOriginal },
                       { value: "a", label: t.dockStyleGlassA },
+                      { value: "filo", label: t.dockStyleFilo },
+                      { value: "proyectos", label: "Proyectos (G)" },
                     ]}
                     onChange={(dockStyle) => update({ dockStyle })} />
                 </Row>

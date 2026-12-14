@@ -37,6 +37,7 @@ use muelle_shell::icons::IconImage;
 pub struct Theme {
     pub light: bool,
     crystal_a: bool,
+    filo: bool,
     /// Blur what is behind the dock; without it the tint is drawn opaque.
     glass: bool,
     tint: Color,
@@ -108,6 +109,7 @@ impl Theme {
         Self {
             light,
             crystal_a: false,
+            filo: false,
             glass,
             tint,
             lens: material == Material::LiquidGlass && glass,
@@ -133,31 +135,62 @@ impl Theme {
     }
 
     pub(crate) fn for_dock(look: Look, style: DockStyle) -> Self {
-        if style == DockStyle::Original {
-            return Self::new(look);
-        }
-        Self {
-            crystal_a: true,
-            tint: if look.glass {
-                rgba(22, 36, 35, 87)
-            } else {
-                rgba(30, 40, 40, 255)
+        match style {
+            DockStyle::Original => Self::new(look),
+            DockStyle::A => Self {
+                crystal_a: true,
+                tint: if look.glass {
+                    rgba(22, 36, 35, 87)
+                } else {
+                    rgba(30, 40, 40, 255)
+                },
+                sheen: 0,
+                rim: [41; 4],
+                separator: rgba(255, 255, 255, 71),
+                shadow: rgba(0, 0, 0, 255),
+                indicator: rgba(255, 255, 255, 230),
+                ..Self::new(Look {
+                    light: false,
+                    material: Material::Standard,
+                    ..look
+                })
             },
-            sheen: 0,
-            rim: [41; 4],
-            separator: rgba(255, 255, 255, 71),
-            shadow: rgba(0, 0, 0, 255),
-            indicator: rgba(255, 255, 255, 230),
-            ..Self::new(Look {
-                light: false,
-                material: Material::Standard,
-                ..look
-            })
+            DockStyle::Filo | DockStyle::Proyectos => {
+                let surface = if look.light {
+                    rgba(248, 247, 245, 255)
+                } else {
+                    rgba(20, 21, 25, 255)
+                };
+                Self {
+                    light: look.light,
+                    crystal_a: false,
+                    filo: true,
+                    glass: false,
+                    tint: surface,
+                    lens: false,
+                    panel_tint: surface,
+                    sheen: 0,
+                    rim: [44; 4],
+                    separator: if look.light {
+                        rgba(0, 0, 0, 38)
+                    } else {
+                        rgba(255, 255, 255, 38)
+                    },
+                    shadow: if look.light {
+                        rgba(0, 0, 0, 36)
+                    } else {
+                        rgba(0, 0, 0, 140)
+                    },
+                    indicator: FILO_ACCENT,
+                }
+            }
         }
     }
 
     fn dock_radius(self, height: f32) -> f32 {
-        if self.crystal_a {
+        if self.filo {
+            (height * 8.0 / 60.0).round()
+        } else if self.crystal_a {
             height * 23.0 / 68.0
         } else {
             height * 0.36
@@ -165,7 +198,9 @@ impl Theme {
     }
 
     fn dock_shadow(self) -> (f32, f32, f32) {
-        if self.crystal_a {
+        if self.filo {
+            (30.0, 10.0, 1.0)
+        } else if self.crystal_a {
             (40.0, 14.0, 0.28)
         } else {
             (22.0, 8.0, 1.0)
@@ -200,6 +235,23 @@ impl Theme {
     /// The menu bar: the same material, a little denser so that the clock
     /// and the status items stay readable over any wallpaper.
     pub(crate) fn for_bar(look: Look) -> Self {
+        if crate::appearance::is_filo() {
+            let tint = if look.light {
+                rgba(248, 247, 245, 255)
+            } else {
+                rgba(20, 21, 25, 255)
+            };
+            return Self {
+                filo: true,
+                glass: false,
+                lens: false,
+                tint,
+                panel_tint: tint,
+                sheen: 0,
+                rim: [38; 4],
+                ..Self::new(look)
+            };
+        }
         let pick = |clear: Color, solid: Color| if look.glass { clear } else { solid };
         let tint = match (look.material, look.light) {
             (Material::Standard, true) => pick(rgba(255, 255, 255, 110), rgba(236, 236, 238, 255)),
@@ -344,10 +396,12 @@ impl GlassSurface {
         rim_brush.SetEndPoint(v2(1.0, 1.0))?;
         rim_brush.SetInterpolationSpace(CompositionColorSpace::RgbLinear)?;
         let stops = rim_brush.ColorStops()?;
+        let rim_rgb = if theme.filo && theme.light { 0 } else { 255 };
         for (at, alpha) in [0.0, 0.35, 0.65, 1.0].into_iter().zip(theme.rim) {
-            stops.Append(
-                &c.CreateColorGradientStopWithOffsetAndColor(at, rgba(255, 255, 255, alpha))?,
-            )?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(
+                at,
+                rgba(rim_rgb, rim_rgb, rim_rgb, alpha),
+            )?)?;
         }
         let rim_geometry = c.CreateRoundedRectangleGeometry()?;
         rim_geometry.SetOffset(v2(stroke / 2.0, stroke / 2.0))?;
@@ -368,6 +422,8 @@ impl GlassSurface {
 
 /// Outline of the icon a dragged app would join in a group.
 const MERGE_ACCENT: Color = rgba(80, 150, 255, 230);
+/// Indigo accent for the Filo dock style (`#6E74F2`).
+const FILO_ACCENT: Color = rgba(110, 116, 242, 255);
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color {
@@ -759,11 +815,14 @@ impl Label {
 
 pub struct Scene {
     pub root: ContainerVisual,
+    dock_layer: ContainerVisual,
+    filo_bar: Option<ContainerVisual>,
     frame: DockFrame,
     height: f32,
     stroke: f32,
     label_gap: f32,
-    indicator_size: f32,
+    indicator_w: f32,
+    indicator_h: f32,
     indicator_y: f32,
     frames: [Visual; 3],
     outline: CompositionRoundedRectangleGeometry,
@@ -820,7 +879,10 @@ impl Scene {
 
         let root = c.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        let layers = root.Children()?;
+        let dock_layer = c.CreateContainerVisual()?;
+        dock_layer.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        root.Children()?.InsertAtTop(&dock_layer)?;
+        let layers = dock_layer.Children()?;
 
         let shadow = c.CreateDropShadow()?;
         let mask = c.CreateNineGridBrush()?;
@@ -849,10 +911,29 @@ impl Scene {
         // Children are placed in window coordinates through `frame`.
         let content = c.CreateContainerVisual()?;
         let children = content.Children()?;
-        let indicator_size = (4.0 * scale).round();
-        let dot = c.CreateEllipseGeometry()?;
-        dot.SetCenter(v2(indicator_size / 2.0, indicator_size / 2.0))?;
-        dot.SetRadius(v2(indicator_size / 2.0, indicator_size / 2.0))?;
+        let (indicator_w, indicator_h) = if theme.filo {
+            ((14.0 * scale).round(), (2.5 * scale).round().max(2.0))
+        } else {
+            let dot_size = (4.0 * scale).round();
+            (dot_size, dot_size)
+        };
+        let (ind_vis_w, ind_vis_h) = if frame.edge.is_vertical() {
+            (indicator_h, indicator_w)
+        } else {
+            (indicator_w, indicator_h)
+        };
+        let indicator_geom: windows::UI::Composition::CompositionGeometry = if theme.filo {
+            let bar = c.CreateRoundedRectangleGeometry()?;
+            bar.SetSize(v2(ind_vis_w, ind_vis_h))?;
+            let r = (ind_vis_w.min(ind_vis_h)) / 2.0;
+            bar.SetCornerRadius(v2(r, r))?;
+            bar.cast()?
+        } else {
+            let dot = c.CreateEllipseGeometry()?;
+            dot.SetCenter(v2(ind_vis_w / 2.0, ind_vis_h / 2.0))?;
+            dot.SetRadius(v2(ind_vis_w / 2.0, ind_vis_h / 2.0))?;
+            dot.cast()?
+        };
         let dot_brush = c.CreateColorBrushWithColor(theme.indicator)?;
 
         // Below the icons: it frames the one under the dragged app.
@@ -894,10 +975,10 @@ impl Scene {
             });
 
             indicators.push(if item.running {
-                let shape = c.CreateSpriteShapeWithGeometry(&dot)?;
+                let shape = c.CreateSpriteShapeWithGeometry(&indicator_geom)?;
                 shape.SetFillBrush(&dot_brush)?;
                 let visual = c.CreateShapeVisual()?;
-                visual.SetSize(v2(indicator_size, indicator_size))?;
+                visual.SetSize(v2(ind_vis_w, ind_vis_h))?;
                 visual.Shapes()?.Append(&shape)?;
                 children.InsertAtTop(&visual)?;
                 Some(visual)
@@ -917,14 +998,76 @@ impl Scene {
         }
         layers.InsertAtTop(&content)?;
 
+        let filo_bar = if theme.filo {
+            let bar_w = (120.0 * scale).round();
+            let bar_h = (5.0 * scale).round().max(4.0);
+            let bar_rect = frame.rect(Rect {
+                x: (layout.width - bar_w) / 2.0,
+                y: layout.height + (1.0 * scale).round(),
+                width: bar_w,
+                height: bar_h,
+            });
+            let bar = c.CreateContainerVisual()?;
+            bar.SetSize(v2(bar_rect.width, bar_rect.height))?;
+            bar.SetOffset(v3(bar_rect.x.round(), bar_rect.y.round()))?;
+            bar.SetOpacity(0.0)?;
+            bar.SetIsVisible(false)?;
+
+            let track_geom = c.CreateRoundedRectangleGeometry()?;
+            track_geom.SetSize(v2(bar_rect.width, bar_rect.height))?;
+            let tr = bar_rect.width.min(bar_rect.height) / 2.0;
+            track_geom.SetCornerRadius(v2(tr, tr))?;
+            let track_shape = c.CreateSpriteShapeWithGeometry(&track_geom)?;
+            let track_color = if theme.light {
+                rgba(27, 28, 31, 64)
+            } else {
+                rgba(233, 233, 236, 56)
+            };
+            track_shape.SetFillBrush(&c.CreateColorBrushWithColor(track_color)?)?;
+            let track_vis = c.CreateShapeVisual()?;
+            track_vis.SetSize(v2(bar_rect.width, bar_rect.height))?;
+            track_vis.Shapes()?.Append(&track_shape)?;
+            bar.Children()?.InsertAtTop(&track_vis)?;
+
+            let notch_len = (22.0 * scale).round();
+            let notch_thick = (2.5 * scale).round().max(2.0);
+            let (nw, nh) = if frame.edge.is_vertical() {
+                (notch_thick, notch_len)
+            } else {
+                (notch_len, notch_thick)
+            };
+            let notch_geom = c.CreateRoundedRectangleGeometry()?;
+            notch_geom.SetSize(v2(nw, nh))?;
+            let nr = nw.min(nh) / 2.0;
+            notch_geom.SetCornerRadius(v2(nr, nr))?;
+            let notch_shape = c.CreateSpriteShapeWithGeometry(&notch_geom)?;
+            notch_shape.SetFillBrush(&c.CreateColorBrushWithColor(FILO_ACCENT)?)?;
+            let notch_vis = c.CreateShapeVisual()?;
+            notch_vis.SetSize(v2(nw, nh))?;
+            notch_vis.SetOffset(v3(
+                ((bar_rect.width - nw) / 2.0).round(),
+                ((bar_rect.height - nh) / 2.0).round(),
+            ))?;
+            notch_vis.Shapes()?.Append(&notch_shape)?;
+            bar.Children()?.InsertAtTop(&notch_vis)?;
+
+            root.Children()?.InsertAtTop(&bar)?;
+            Some(bar)
+        } else {
+            None
+        };
+
         Ok(Self {
             root,
+            dock_layer,
+            filo_bar,
             frame,
             height: layout.height,
             stroke,
             label_gap: 8.0 * scale,
-            indicator_size,
-            indicator_y: theme.dock_indicator_y(layout, scale, indicator_size),
+            indicator_w,
+            indicator_h,
+            indicator_y: theme.dock_indicator_y(layout, scale, indicator_h),
             frames: [shadow_host.cast()?, glass.cast()?, rim.cast()?],
             outline,
             rim_geometry,
@@ -1009,7 +1152,13 @@ impl Scene {
         let fit = |value: f32| if snap { value.round() } else { value };
         let place = |rect: Rect| self.frame.rect(rect);
         let (slide_x, slide_y) = self.frame.outward(slide);
-        self.root.SetOffset(v3(slide_x, slide_y))?;
+        self.dock_layer.SetOffset(v3(slide_x, slide_y))?;
+        if let Some(bar) = &self.filo_bar {
+            let hidden_t = (slide / self.height.max(1.0)).clamp(0.0, 1.0);
+            let bar_opacity = ((hidden_t - 0.45) / 0.45).clamp(0.0, 1.0);
+            bar.SetOpacity(bar_opacity)?;
+            bar.SetIsVisible(bar_opacity > 0.01)?;
+        }
         self.raise(drag.map(|drag| drag.index))?;
         self.place_merge(target.and_then(|index| {
             Some((
@@ -1042,16 +1191,22 @@ impl Scene {
                 height,
             } = *rect;
             let dragged = drag.filter(|drag| drag.index == index);
+            let hover_lift = if self.attention_theme.filo && hovered == Some(index) && drag.is_none()
+            {
+                (3.0 * self.scale).round()
+            } else {
+                0.0
+            };
             let (x, y) = match dragged.filter(|drag| !drag.ghost) {
                 Some(drag) => (drag.center.0 - width / 2.0, drag.center.1 - height / 2.0),
-                None => (x, y - lifts.get(index).copied().unwrap_or(0.0)),
+                None => (x, y - lifts.get(index).copied().unwrap_or(0.0) - hover_lift),
             };
             // In dock coordinates up to here; from here on, in the window.
             let dot = place(Rect {
-                x: x + (width - self.indicator_size) / 2.0,
+                x: x + (width - self.indicator_w) / 2.0,
                 y: self.indicator_y,
-                width: self.indicator_size,
-                height: self.indicator_size,
+                width: self.indicator_w,
+                height: self.indicator_h,
             });
             let Rect {
                 x,

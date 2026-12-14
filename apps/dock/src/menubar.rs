@@ -3369,6 +3369,38 @@ impl MenuBar {
             }
             return self.refresh(gfx);
         }
+        if self.panel == Some(Island::Music) && y >= (self.bounds.bottom - self.bounds.top) as f32 {
+            if let Some(track) = self.look.as_ref().and_then(|look| look.track.as_ref()) {
+                let mut wt = muelle_shell::tracker::WindowTracker::default();
+                let windows = wt.list();
+                let title_l = track.title.to_ascii_lowercase();
+                let artist_l = track.artist.to_ascii_lowercase();
+                let target = windows
+                    .iter()
+                    .find(|w| {
+                        let wt_title = muelle_shell::tracker::title(w.hwnd).to_ascii_lowercase();
+                        (!title_l.is_empty() && wt_title.contains(&title_l))
+                            || (!artist_l.is_empty() && wt_title.contains(&artist_l))
+                    })
+                    .or_else(|| {
+                        windows.iter().find(|w| {
+                            let id = w.app_id.to_ascii_lowercase();
+                            id.contains("spotify")
+                                || id.contains("chrome")
+                                || id.contains("msedge")
+                                || id.contains("firefox")
+                                || id.contains("brave")
+                                || id.contains("vlc")
+                        })
+                    })
+                    .map(|w| w.hwnd);
+                if let Some(hwnd) = target {
+                    self.dismiss_island(gfx)?;
+                    launcher::activate(&[hwnd]);
+                }
+            }
+            return Ok(());
+        }
         if resting_island || y >= (self.bounds.bottom - self.bounds.top) as f32 {
             return Ok(());
         }
@@ -3426,6 +3458,28 @@ impl MenuBar {
     }
 
     pub fn input_switcher_anchor(&self, x: f32, y: f32) -> Option<POINT> {
+        self.action_anchor(x, y, Action::InputLanguage)
+    }
+
+    pub fn sound_switcher_anchor(&self, x: f32, y: f32) -> Option<POINT> {
+        self.action_anchor(x, y, Action::Sound)
+    }
+
+    fn action_anchor(&self, x: f32, y: f32, target: Action) -> Option<POINT> {
+        if y < 0.0 || y >= (self.bounds.bottom - self.bounds.top) as f32 {
+            return None;
+        }
+        self.zones
+            .iter()
+            .find(|(left, right, action)| *action == target && x >= *left && x < *right)
+            .map(|(left, right, _)| POINT {
+                x: self.bounds.left + ((left + right) / 2.0) as i32,
+                y: self.bounds.bottom,
+            })
+    }
+
+    #[allow(dead_code)]
+    fn _unused_input_anchor(&self, x: f32, y: f32) -> Option<POINT> {
         if y < 0.0 || y >= (self.bounds.bottom - self.bounds.top) as f32 {
             return None;
         }
@@ -4182,7 +4236,9 @@ impl MenuBar {
             gfx.text_brush(&look.clock.right, scale, look.zoned, ink)?,
             Action::Clock,
         ));
-        items.push((gfx.control_center_brush(scale, ink)?, Action::QuickSettings));
+        if !crate::appearance::is_filo() {
+            items.push((gfx.control_center_brush(scale, ink)?, Action::QuickSettings));
+        }
         // Privacy indicators, as the Windows tray shows them: something is
         // using the microphone or camera right now.
         let privacy = status.privacy;
@@ -4224,10 +4280,21 @@ impl MenuBar {
         // icon goes straight to the list of networks (issue #55).
         match status.network {
             Network::Wifi { bars, has_internet } => {
-                items.push((
-                    gfx.wifi_brush(bars, has_internet, scale, ink)?,
-                    Action::Network,
-                ));
+                if crate::appearance::is_filo() {
+                    let glyph = match bars {
+                        0 => '\u{E871}',
+                        1 => '\u{E872}',
+                        2 => '\u{E873}',
+                        3 => '\u{E874}',
+                        _ => '\u{E701}',
+                    };
+                    items.push((symbol(&[(glyph, 1.0)])?, Action::Network));
+                } else {
+                    items.push((
+                        gfx.wifi_brush(bars, has_internet, scale, ink)?,
+                        Action::Network,
+                    ));
+                }
             }
             Network::Ethernet => {
                 items.push((symbol(&[(glyph::ETHERNET, 1.0)])?, Action::Network));
@@ -4252,10 +4319,28 @@ impl MenuBar {
                     gfx.text_brush(&format!("{}%", battery.percent), scale, false, ink)?,
                 ));
             }
-            items.push((
-                gfx.battery_brush(battery.percent, battery.charging, battery.saver, scale, ink)?,
-                Action::Power,
-            ));
+            if crate::appearance::is_filo() {
+                let step = (battery.percent.min(100) / 10) as usize;
+                let glyph = if battery.charging {
+                    const CHG: [char; 11] = [
+                        '\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}',
+                        '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}',
+                    ];
+                    CHG[step]
+                } else {
+                    const DIS: [char; 11] = [
+                        '\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}',
+                        '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}',
+                    ];
+                    DIS[step]
+                };
+                items.push((symbol(&[(glyph, 1.0)])?, Action::Power));
+            } else {
+                items.push((
+                    gfx.battery_brush(battery.percent, battery.charging, battery.saver, scale, ink)?,
+                    Action::Power,
+                ));
+            }
         }
         for device in look.accessories.into_iter().flatten().rev() {
             let value = device

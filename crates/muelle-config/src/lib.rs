@@ -241,6 +241,8 @@ pub enum DockPosition {
 #[serde(rename_all = "lowercase")]
 pub enum DockStyle {
     A,
+    Filo,
+    Proyectos,
     #[default]
     #[serde(other)]
     Original,

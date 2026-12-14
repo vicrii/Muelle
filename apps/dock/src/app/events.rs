@@ -155,10 +155,98 @@ pub fn menu_bar_clicked(x: f32, y: f32) {
                     dark: !crate::appearance::menu_bar_light(),
                 }));
             }
+            if let Some(anchor) = bar.sound_switcher_anchor(x, y) {
+                bar.dismiss_island(&app.gfx)?;
+                return Ok(Some(Outside::AudioMenu {
+                    gfx: app.gfx.clone(),
+                    anchor,
+                    dark: !crate::appearance::menu_bar_light(),
+                }));
+            }
             bar.click(&app.gfx, x, y)?;
         }
         Ok(None)
     });
+}
+
+fn alt_tab_icons(
+    app: &App,
+) -> std::collections::HashMap<String, windows::UI::Composition::CompositionSurfaceBrush> {
+    app.assets
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.icon.clone()?)))
+        .collect()
+}
+
+pub fn alt_tab_step(delta: isize) {
+    with_app("alt+tab paso", |app| {
+        let icons = alt_tab_icons(app);
+        if let Some(view) = &mut app.alt_tab {
+            view.step(delta, &app.gfx, &icons)?;
+        } else {
+            let windows = app.tracker.list_with_workspaces(app.config.show_other_workspaces);
+            app.alt_tab = crate::alt_tab::AltTabView::show(&app.gfx, &windows, &icons, delta)?;
+        }
+        Ok(())
+    });
+}
+
+pub fn alt_tab_commit() {
+    let target = with_app_result("alt+tab activar", |app| {
+        Ok(app.alt_tab.take().and_then(|v| v.selected_hwnd()))
+    });
+    if let Some(Some(hwnd)) = target {
+        muelle_shell::launcher::activate(&[hwnd]);
+    }
+}
+
+pub fn alt_tab_cancel() {
+    with_app("alt+tab cancelar", |app| {
+        app.alt_tab = None;
+        Ok(())
+    });
+}
+
+pub fn alt_tab_jump(idx: usize) {
+    let target = with_app_result("alt+tab salto", |app| {
+        Ok(app.alt_tab.take().and_then(|mut v| v.jump(idx)))
+    });
+    if let Some(Some(hwnd)) = target {
+        muelle_shell::launcher::activate(&[hwnd]);
+    }
+}
+
+pub fn alt_tab_close() {
+    with_app("alt+tab cerrar", |app| {
+        if let Some(hwnd) = app.alt_tab.as_ref().and_then(|v| v.selected_hwnd()) {
+            muelle_shell::tracker::request_close_window(hwnd);
+            app.alt_tab = None;
+            crate::alt_tab::set_inactive();
+        }
+        Ok(())
+    });
+}
+
+pub fn alt_tab_hover(x: i32, y: i32) {
+    with_app("alt+tab hover", |app| {
+        let icons = alt_tab_icons(app);
+        if let Some(view) = &mut app.alt_tab {
+            view.hover_point(x, y, &app.gfx, &icons)?;
+        }
+        Ok(())
+    });
+}
+
+fn with_app_result<T>(
+    what: &str,
+    f: impl FnOnce(&mut App) -> Result<T>,
+) -> Option<T> {
+    let mut out = None;
+    with_app(what, |app| {
+        out = Some(f(app)?);
+        Ok(())
+    });
+    out
 }
 
 pub fn menu_bar_volume_press(x: f32, y: f32) {
@@ -666,6 +754,11 @@ pub(super) unsafe extern "system" fn wndproc(
             });
         }
         edge_watch::CHANGED => with_app("borde de pantalla", App::edge_changed),
+        crate::alt_tab::MSG_STEP => alt_tab_step(w.0 as isize),
+        crate::alt_tab::MSG_COMMIT => alt_tab_commit(),
+        crate::alt_tab::MSG_CANCEL => alt_tab_cancel(),
+        crate::alt_tab::MSG_JUMP => alt_tab_jump(w.0),
+        crate::alt_tab::MSG_CLOSE => alt_tab_close(),
         WM_TIMER if w.0 == EDGE_TIMER => with_app("mostrar al llegar al borde", App::edge_rested),
         WM_TIMER if w.0 == PREVIEW_TIMER => with_app("selector de ventanas", App::preview_tick),
         WM_TIMER if w.0 == HIDE_TIMER => {

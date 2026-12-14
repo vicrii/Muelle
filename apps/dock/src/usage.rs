@@ -29,8 +29,8 @@ use windows::Win32::{
     UI::WindowsAndMessaging::PostMessageW,
 };
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const REVEAL_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const REVEAL_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
@@ -733,13 +733,7 @@ fn home() -> Option<PathBuf> {
     env::var_os("USERPROFILE").map(PathBuf::from)
 }
 
-fn fetch_claude(client: &Client) -> ProviderUsage {
-    let Some(root) = env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home().map(|path| path.join(".claude")))
-    else {
-        return sign_in();
-    };
+fn fetch_claude_account(client: &Client, root: &Path, prefix: Option<&str>) -> ProviderUsage {
     let Ok(contents) = fs::read(root.join(".credentials.json")) else {
         return sign_in();
     };
@@ -770,7 +764,21 @@ fn fetch_claude(client: &Client) -> ProviderUsage {
     let Ok(value) = serde_json::from_str::<Value>(&body) else {
         return unavailable();
     };
-    let windows = parse_claude(&value);
+    let mut windows = parse_claude(&value);
+    if let Some(tag) = prefix {
+        for w in &mut windows {
+            let base = if let Some(existing) = &w.label {
+                existing.clone()
+            } else if w.minutes >= 24 * 60 {
+                format!("{}d", w.minutes / (24 * 60))
+            } else if w.minutes >= 60 {
+                format!("{}h", w.minutes / 60)
+            } else {
+                format!("{}m", w.minutes)
+            };
+            w.label = Some(format!("{tag} {base}"));
+        }
+    }
     if windows.is_empty() {
         unavailable()
     } else {
@@ -778,54 +786,49 @@ fn fetch_claude(client: &Client) -> ProviderUsage {
     }
 }
 
-fn fetch_codex(client: &Client) -> ProviderUsage {
+fn fetch_claude(client: &Client) -> ProviderUsage {
+    let primary = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home().map(|path| path.join(".claude")));
+    let secondary = home()
+        .map(|path| path.join(".claude-z01p"))
+        .filter(|path| path.join(".credentials.json").is_file());
+
+    let Some(primary) = primary else {
+        return sign_in();
+    };
+    if let Some(second) = secondary {
+        let mut combined = Vec::new();
+        let a = fetch_claude_account(client, &primary, Some("CL"));
+        if a.state == State::Ready {
+            combined.extend(a.windows);
+        }
+        let b = fetch_claude_account(client, &second, Some("CZ"));
+        if b.state == State::Ready {
+            combined.extend(b.windows);
+        }
+        if !combined.is_empty() {
+            return ready(combined);
+        }
+        return if a.state == State::SignIn && b.state == State::SignIn {
+            sign_in()
+        } else {
+            unavailable()
+        };
+    }
+    fetch_claude_account(client, &primary, None)
+}
+
+fn fetch_codex(_client: &Client) -> ProviderUsage {
     let Some(root) = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| home().map(|path| path.join(".codex")))
     else {
         return sign_in();
     };
-    let Ok(contents) = fs::read(root.join("auth.json")) else {
-        return local_codex(&root).unwrap_or_else(sign_in);
-    };
-    let Ok(credentials) = serde_json::from_slice::<Value>(&contents) else {
-        return local_codex(&root).unwrap_or_else(unavailable);
-    };
-    let Some(token) = credentials
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-    else {
-        return local_codex(&root).unwrap_or_else(sign_in);
-    };
-    let mut request = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .bearer_auth(token);
-    if let Some(account) = credentials
-        .pointer("/tokens/account_id")
-        .and_then(Value::as_str)
-        .filter(|account| !account.is_empty())
-    {
-        request = request.header("ChatGPT-Account-ID", account);
-    }
-    let Ok(response) = request.send() else {
-        return local_codex(&root).unwrap_or_else(unavailable);
-    };
-    if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
-        return local_codex(&root).unwrap_or_else(sign_in);
-    }
-    let Ok(body) = response.error_for_status().and_then(|value| value.text()) else {
-        return local_codex(&root).unwrap_or_else(unavailable);
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&body) else {
-        return local_codex(&root).unwrap_or_else(unavailable);
-    };
-    let windows = parse_codex(&value);
-    if windows.is_empty() {
-        local_codex(&root).unwrap_or_else(|| ready(windows))
-    } else {
-        ready(windows)
-    }
+    // Read local Codex session logs only (same safe local-first approach as T3 Code,
+    // avoiding external OAuth endpoint polling).
+    local_codex(&root).unwrap_or_else(unavailable)
 }
 
 fn fetch_opencode(client: &Client) -> ProviderUsage {

@@ -23,7 +23,7 @@ use windows::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
                 IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SWP_NOACTIVATE,
                 SWP_SHOWWINDOW, SetTimer, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-                WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
                 WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                 WS_POPUP,
             },
@@ -50,7 +50,7 @@ const HEADER: f32 = 24.0;
 const ARC: f32 = 16.0;
 const PREVIEW_INSET: f32 = 4.0;
 const CLOSE_BUTTON_GAP: f32 = 4.0;
-const OPEN_SECONDS: f32 = 0.2;
+const OPEN_SECONDS: f32 = 0.12;
 const LEAVE_DELAY: Duration = Duration::from_millis(220);
 
 /// Pure layout shared by rendering and hit testing, including negative-origin
@@ -360,7 +360,7 @@ impl MultiWindowView {
                 bounds.bottom - bounds.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            SetTimer(Some(hwnd), TIMER, 16, None);
+            SetTimer(Some(hwnd), TIMER, 6, None);
         }
         view.update()?;
         Ok(view)
@@ -553,27 +553,42 @@ impl MultiWindowView {
         if progress >= 1.0 && self.drawn == Some(hovered) && self.close_hovered == close_hovered {
             return Ok(());
         }
+        let settled = self.drawn.is_some();
         self.close_hovered = close_hovered;
         let center = (self.anchor.left + (self.anchor.right - self.anchor.left) / 2
             - self.layout.bounds.left) as f32;
-        let travel = (1.0 - eased) * 36.0 * self.scale;
+        let travel = (1.0 - eased) * 24.0 * self.scale;
         for (index, (card, rect)) in self.cards.iter().zip(&self.layout.cards).enumerate() {
             let width = (rect.right - rect.left) as f32;
-            // Above a bottom dock the cards fan out of the icon and rise; beside
-            // a side dock they slide out of it.
-            let (x, y) = match self.layout.edge {
-                DockEdge::Bottom => {
-                    let start_x = center - width / 2.0;
-                    (
-                        start_x + (rect.left as f32 - start_x) * eased,
-                        rect.top as f32 + travel,
-                    )
+            if !settled {
+                // Above a bottom dock the cards fan out of the icon and rise; beside
+                // a side dock they slide out of it.
+                let (x, y) = match self.layout.edge {
+                    DockEdge::Bottom => {
+                        let start_x = center - width / 2.0;
+                        (
+                            start_x + (rect.left as f32 - start_x) * eased,
+                            rect.top as f32 + travel,
+                        )
+                    }
+                    DockEdge::Left => (rect.left as f32 - travel, rect.top as f32),
+                    DockEdge::Right => (rect.left as f32 + travel, rect.top as f32),
+                };
+                card.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+                card.root.SetOpacity(eased)?;
+                if let Some(&hwnd) = self.windows.get(self.page + index) {
+                    self.thumbnails.place_preview(
+                        hwnd,
+                        RECT {
+                            left: (x + PREVIEW_INSET * self.scale).round() as i32,
+                            top: (y + thumbnail_top_inset(self.scale)).round() as i32,
+                            right: (x + width - PREVIEW_INSET * self.scale).round() as i32,
+                            bottom: (y + (CARD_HEIGHT - 31.0) * self.scale).round() as i32,
+                        },
+                        (255.0 * eased) as u8,
+                    );
                 }
-                DockEdge::Left => (rect.left as f32 - travel, rect.top as f32),
-                DockEdge::Right => (rect.left as f32 + travel, rect.top as f32),
-            };
-            card.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-            card.root.SetOpacity(eased)?;
+            }
             card.highlight
                 .SetOpacity(if hovered == Some(index) { 1.0 } else { 0.0 })?;
             card.close_btn.SetBrush(if close_hovered == Some(index) {
@@ -583,31 +598,18 @@ impl MultiWindowView {
             })?;
             card.close_btn
                 .SetOpacity(if hovered == Some(index) { 1.0 } else { 0.0 })?;
-            if let Some(&hwnd) = self.windows.get(self.page + index) {
-                self.thumbnails.place_preview(
-                    hwnd,
-                    RECT {
-                        left: (x + PREVIEW_INSET * self.scale).round() as i32,
-                        top: (y + thumbnail_top_inset(self.scale)).round() as i32,
-                        right: (x + width - PREVIEW_INSET * self.scale).round() as i32,
-                        bottom: (y + (CARD_HEIGHT - 31.0) * self.scale).round() as i32,
-                    },
-                    (255.0 * eased) as u8,
-                );
-            }
         }
         self.drawn = (progress >= 1.0).then_some(hovered);
-        // Run quickly only during the opening view animation. Nothing is polled
-        // when the popup is closed, and thumbnail pixels are maintained by DWM.
+        // Keep hover feedback responsive at 165 Hz (~6 ms) while open;
+        // thumbnails are not updated again once settled.
         unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                TIMER,
-                if progress < 1.0 { 16 } else { 60 },
-                None,
-            );
+            SetTimer(Some(self.hwnd), TIMER, 6, None);
         }
         Ok(())
+    }
+
+    pub fn is_opening(&self) -> bool {
+        self.animated && self.drawn.is_none()
     }
 
     /// Returns false after Escape, an outside click, or leaving the view/icon bridge.
@@ -781,6 +783,7 @@ unsafe extern "system" fn multi_window_view_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => app::multi_window_view_tick(),
         WM_TIMER if w.0 == TIMER => app::multi_window_view_tick(),
         WM_LBUTTONDOWN => app::multi_window_view_press(),
         WM_LBUTTONUP => app::multi_window_view_release(),
