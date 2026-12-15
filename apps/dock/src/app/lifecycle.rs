@@ -292,6 +292,7 @@ pub fn run() -> Result<()> {
             cursor: 0.0,
             amount: Spring::at(0.0, HOVER_OMEGA),
             last_frame: Instant::now(),
+            render_pending: false,
         };
         let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let _ = CONFIG_CHANGED.set(RegisterWindowMessageW(
@@ -505,6 +506,9 @@ impl App {
 
     pub(super) fn tick(&mut self) -> Result<Option<Outside>> {
         let now = Instant::now();
+        // Decided before stepping, so the frame that settles an animation
+        // (or ends a flight) is still drawn.
+        let dock_busy = self.dock_animating();
         let flying = self.flights.len();
         let gfx = &self.gfx;
         let snapshots = &mut self.snapshots;
@@ -552,7 +556,12 @@ impl App {
         if let Some(view) = self.group_view.as_mut().filter(|v| v.is_opening()) {
             let _ = view.update();
         }
-        self.render()?;
+        // A popup that is only opening has its own frames: do not redo the
+        // whole dock for it.
+        self.render_pending = false;
+        if dock_busy || self.flights.len() != flying {
+            self.render()?;
+        }
         Ok(restore.map(|hwnd| Outside::Activate(vec![hwnd])))
     }
 
@@ -613,8 +622,11 @@ impl App {
         self.refresh()
     }
 
-    pub(super) fn is_animating(&self) -> bool {
-        !self.amount.is_settled()
+    /// The dock's own animation (magnifier, slide, reorder, bounces, flights,
+    /// or a frame requested by the mouse) as opposed to a popup opening.
+    fn dock_animating(&self) -> bool {
+        self.render_pending
+            || !self.amount.is_settled()
             || !self.slide.is_settled()
             || self
                 .stage
@@ -622,6 +634,10 @@ impl App {
                 .is_some_and(|stage| stage.reorder.is_some())
             || !self.bounces.is_empty()
             || !self.flights.is_empty()
+    }
+
+    pub(super) fn is_animating(&self) -> bool {
+        self.dock_animating()
             || self.preview.as_ref().is_some_and(|p| p.is_opening())
             || self.group_view.as_ref().is_some_and(|v| v.is_opening())
     }

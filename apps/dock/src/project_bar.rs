@@ -6,8 +6,12 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::Path,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use chrono::Local;
@@ -37,7 +41,7 @@ use windows::{
         UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         UI::WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DispatchMessageW,
-            DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetMessageW, HICON,
+            CopyIcon, DestroyIcon, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetMessageW, HICON,
             HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICON_SMALL2, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
             KillTimer, MSG, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
             SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
@@ -149,6 +153,41 @@ pub fn classify(app_id: &str, title: &str) -> Project {
     Project::Sistema
 }
 
+/// How long a window without a readable icon waits before asking again.
+const ICON_RETRY: Duration = Duration::from_secs(5);
+
+/// A private copy of a window's icon (`CopyIcon`), so the handle stays valid
+/// even if the app destroys its own; destroyed when the entry is dropped.
+struct IconEntry {
+    icon: Option<HICON>,
+    at: Instant,
+}
+
+impl IconEntry {
+    fn read(hwnd: HWND) -> Self {
+        Self {
+            icon: window_icon(hwnd),
+            at: Instant::now(),
+        }
+    }
+
+    /// `None` entries are retried after `ICON_RETRY`; found icons are kept.
+    fn expired(&self) -> bool {
+        self.icon.is_none() && self.at.elapsed() >= ICON_RETRY
+    }
+}
+
+impl Drop for IconEntry {
+    fn drop(&mut self) {
+        if let Some(icon) = self.icon.take() {
+            // SAFETY: The handle is our own copy made by `CopyIcon`.
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppItem {
     hwnd: Option<isize>,
@@ -183,7 +222,7 @@ struct BarState {
     /// Kept between refreshes so the app ids stay cached.
     tracker: WindowTracker,
     /// Window icons by window: `WM_GETICON` blocks for up to 30 ms each.
-    icons: HashMap<isize, Option<HICON>>,
+    icons: HashMap<isize, IconEntry>,
     /// Whether `TrackMouseEvent(TME_LEAVE)` is armed for the pointer.
     tracking: bool,
     /// Whether the timer runs at `REFRESH_MS` (true) or `IDLE_REFRESH_MS`.
@@ -196,23 +235,46 @@ thread_local! {
     static BAR: RefCell<Option<BarState>> = const { RefCell::new(None) };
 }
 
+/// Set by `stop`; the thread checks it right after publishing its id, so a
+/// `stop` that races with a still-starting thread is not lost.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
 /// Ends the bar's thread: its message loop stops, the AppBar space is
-/// returned (`ABM_REMOVE`) and COM is released.
+/// returned (`ABM_REMOVE`) and COM is released. Waits (up to 2 s) for the
+/// thread so the AppBar is really released before the process exits.
 #[allow(dead_code)]
 pub fn stop() {
-    let thread = THREAD_ID.swap(0, Ordering::AcqRel);
+    STOPPING.store(true, Ordering::SeqCst);
+    let thread = THREAD_ID.swap(0, Ordering::SeqCst);
     if thread != 0 {
         // SAFETY: Posting a scalar message to a thread queue created by `run_thread`.
         unsafe {
             let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
+    let handle = HANDLE.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(handle) = handle {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+        // Otherwise the handle is dropped (detached) so the exit never hangs.
+    }
 }
 
 pub fn start() {
-    let _ = thread::Builder::new()
+    STOPPING.store(false, Ordering::SeqCst);
+    if let Ok(handle) = thread::Builder::new()
         .name("muelle-project-bar".into())
-        .spawn(run_thread);
+        .spawn(run_thread)
+        && let Ok(mut guard) = HANDLE.lock()
+    {
+        *guard = Some(handle);
+    }
 }
 
 fn run_thread() {
@@ -255,12 +317,13 @@ fn run_bar() {
     // SAFETY: A timer on our own window; the first tick may slow it down.
     unsafe {
         SetTimer(Some(hwnd), REFRESH_TIMER, REFRESH_MS, None);
-        THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+        THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
     }
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // A `stop` that ran before the id was published has nothing to post to.
+        while !STOPPING.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -490,10 +553,17 @@ impl BarState {
                     launch_id: None,
                     label: short_label(&w.app_id, &title),
                     project: proj,
-                    icon: *self
-                        .icons
-                        .entry(w.hwnd)
-                        .or_insert_with(|| window_icon(HWND(w.hwnd as *mut _))),
+                    icon: {
+                        let hwnd = HWND(w.hwnd as *mut _);
+                        let entry = self
+                            .icons
+                            .entry(w.hwnd)
+                            .or_insert_with(|| IconEntry::read(hwnd));
+                        if entry.expired() {
+                            *entry = IconEntry::read(hwnd);
+                        }
+                        entry.icon
+                    },
                     focused: w.hwnd == fg,
                 });
             }
@@ -1063,7 +1133,14 @@ unsafe fn draw_str(
     }
 }
 
+/// Reads the window's icon and returns a private copy the caller must destroy.
 fn window_icon(hwnd: HWND) -> Option<HICON> {
+    let shared = shared_window_icon(hwnd)?;
+    // SAFETY: `shared` was just read from the window; the copy is independent.
+    unsafe { CopyIcon(shared).ok() }
+}
+
+fn shared_window_icon(hwnd: HWND) -> Option<HICON> {
     unsafe {
         for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
             let mut result: usize = 0;

@@ -263,6 +263,21 @@ pub fn alt_tab_close() {
     });
 }
 
+/// Middle click: closes the window under the pointer only if the click
+/// landed on a valid row (not on the preview pane or the margins).
+pub fn alt_tab_close_at(x: i32, y: i32) {
+    let on_row = with_app_result("alt+tab fila", |app| {
+        Ok(app
+            .alt_tab
+            .as_ref()
+            .is_some_and(|view| view.row_at(x, y).is_some()))
+    })
+    .unwrap_or(false);
+    if on_row {
+        alt_tab_close();
+    }
+}
+
 pub fn alt_tab_hover(x: i32, y: i32) {
     with_app("alt+tab hover", |app| {
         if let Some(view) = &mut app.alt_tab {

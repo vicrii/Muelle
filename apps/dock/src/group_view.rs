@@ -470,7 +470,7 @@ impl GroupView {
                 bounds.bottom - bounds.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            SetTimer(Some(hwnd), TIMER, 6, None);
+            SetTimer(Some(hwnd), TIMER, 32, None);
         }
         view.update()?;
         Ok(view)
@@ -652,17 +652,19 @@ impl GroupView {
             self.draw(elapsed, start, lit)?;
         }
         self.drawn = (!moving).then_some(lit);
-        // Quick while unfolding; then just often enough to follow the pointer.
+        // Slow fallback while unfolding (the frame loop paces it); quick while pressed.
         // SAFETY: Our own timer; setting it again replaces it.
         unsafe {
             SetTimer(
                 Some(self.hwnd),
                 TIMER,
-                if moving || self.pressed.is_some() {
-                    // While unfolding, the message loop paces frames with
-                    // DwmFlush (see `is_opening`); this is only a fallback.
+                if !moving && self.pressed.is_some() {
                     6
                 } else {
+                    // While unfolding, the message loop paces frames with
+                    // DwmFlush (see `is_opening`); the timer is only a slow
+                    // fallback so the two do not double the frames.
+                    // Otherwise:
                     // Settled: pointer moves reach `update` through
                     // WM_MOUSEMOVE, so the timer only watches Esc and clicks.
                     32

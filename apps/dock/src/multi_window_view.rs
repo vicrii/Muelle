@@ -367,7 +367,7 @@ impl MultiWindowView {
                 bounds.bottom - bounds.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            SetTimer(Some(hwnd), TIMER, 6, None);
+            SetTimer(Some(hwnd), TIMER, SETTLED_TICK_MS, None);
         }
         view.update()?;
         Ok(view)
@@ -618,10 +618,14 @@ impl MultiWindowView {
                 .SetOpacity(if hovered == Some(index) { 1.0 } else { 0.0 })?;
         }
         self.drawn = (progress >= 1.0).then_some(hovered);
-        // Fast while the cards fly in (the message loop paces that with
-        // DwmFlush); once settled the timer only checks for leave/Esc/clicks,
+        // While the cards fly in the message loop paces frames with DwmFlush
+        // and the timer is only a slow fallback; once settled the timer only checks for leave/Esc/clicks,
         // as hover already arrives with WM_MOUSEMOVE.
-        let interval = if progress >= 1.0 { SETTLED_TICK_MS } else { 6 };
+        let interval = if progress >= 1.0 || self.animated {
+            SETTLED_TICK_MS
+        } else {
+            6
+        };
         unsafe {
             SetTimer(Some(self.hwnd), TIMER, interval, None);
         }

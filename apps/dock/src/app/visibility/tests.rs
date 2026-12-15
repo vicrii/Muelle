@@ -143,6 +143,7 @@ impl Fixture {
             cursor: 0.0,
             amount: Spring::at(0.0, HOVER_OMEGA),
             last_frame: Instant::now(),
+            render_pending: false,
         };
         Ok(Self {
             app,

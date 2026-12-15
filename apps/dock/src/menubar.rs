@@ -1356,6 +1356,14 @@ fn focus_music_window() {
     else {
         return;
     };
+    // Listing windows and asking titles can block on a hung app: never on
+    // the UI thread. The worker owns plain strings only.
+    let _ = std::thread::Builder::new()
+        .name("muelle-music-focus".into())
+        .spawn(move || focus_music_window_blocking(&title, &artist));
+}
+
+fn focus_music_window_blocking(title: &str, artist: &str) {
     let mut tracker = muelle_shell::tracker::WindowTracker::default();
     let windows = tracker.list();
     let title_l = title.to_ascii_lowercase();
@@ -1381,21 +1389,31 @@ fn focus_music_window() {
     }
 }
 
-/// Whether any mouse button is held down right now.
-fn any_mouse_button_down() -> bool {
+/// Reads every mouse button: `(held now, pressed since the last read)`. The
+/// "pressed since" bit of `GetAsyncKeyState` catches clicks shorter than the
+/// polling interval; reading it clears it.
+fn mouse_buttons() -> (bool, bool) {
     // Left, right, middle and the two side buttons.
     [0x01, 0x02, 0x04, 0x05, 0x06]
         .into_iter()
         // SAFETY: Reads the asynchronous state of a virtual key.
-        .any(|key| unsafe { GetAsyncKeyState(key) } < 0)
+        .map(|key| unsafe { GetAsyncKeyState(key) })
+        .fold((false, false), |(down, edge), state| {
+            (down || state < 0, edge || state & 1 != 0)
+        })
+}
+
+/// Whether any mouse button is held down right now.
+fn any_mouse_button_down() -> bool {
+    mouse_buttons().0
 }
 
 /// On a fresh button press outside the trigger, the panel and the Bluetooth
 /// trigger, asks the bar to close the island. The click is never consumed.
 fn poll_outside_click(hwnd: HWND) {
-    let down = any_mouse_button_down();
-    if !down || OUTSIDE_BUTTON_WAS_DOWN.swap(true, Ordering::Relaxed) {
-        OUTSIDE_BUTTON_WAS_DOWN.store(down, Ordering::Relaxed);
+    let (down, edge) = mouse_buttons();
+    // A press that began and ended between two polls only leaves the edge bit.
+    if OUTSIDE_BUTTON_WAS_DOWN.swap(down, Ordering::Relaxed) || !(down || edge) {
         return;
     }
     let mut point = POINT::default();

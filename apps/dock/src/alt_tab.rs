@@ -219,6 +219,19 @@ pub struct AltTabView {
     highlight_placed: bool,
 }
 
+/// Destroys the window if `show` fails before the view takes ownership.
+struct WindowGuard(HWND);
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        // SAFETY: The window was created on this thread and is not yet owned
+        // by an `AltTabView`.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 impl Drop for AltTabView {
     fn drop(&mut self) {
         self.thumbnails.sync(&[]);
@@ -319,6 +332,7 @@ impl AltTabView {
             )?
         };
 
+        let guard = WindowGuard(hwnd);
         let enable = BOOL::from(true);
         unsafe {
             let _ = DwmSetWindowAttribute(
@@ -347,6 +361,8 @@ impl AltTabView {
         let preview_bottom = height - px(PAD + 4.0) as i32;
 
         let headers = (0..entries.len()).map(|_| None).collect();
+        // From here on the view owns the window (its `Drop` destroys it).
+        std::mem::forget(guard);
         let mut view = Self {
             hwnd,
             target: Some(target),
@@ -648,14 +664,21 @@ impl AltTabView {
         self.entries.get(self.selected).map(|e| e.hwnd)
     }
 
-    pub fn hover_point(&mut self, x: i32, y: i32, gfx: &Gfx) -> Result<()> {
+    /// The list row under a client point, if the point is over a valid row.
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
         let s = self.scale;
         let px = |v: f32| (v * s).round();
         if (x as f32) > px(LIST_W) || (y as f32) < px(PAD) {
-            return Ok(());
+            return None;
         }
         let idx = ((y as f32 - px(PAD)) / px(ROW_H)) as usize;
-        if idx < self.entries.len() && idx != self.selected {
+        (idx < self.entries.len()).then_some(idx)
+    }
+
+    pub fn hover_point(&mut self, x: i32, y: i32, gfx: &Gfx) -> Result<()> {
+        if let Some(idx) = self.row_at(x, y)
+            && idx != self.selected
+        {
             self.selected = idx;
             self.update_selection(gfx)?;
         }
@@ -687,7 +710,7 @@ unsafe extern "system" fn alt_tab_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             crate::app::alt_tab_hover(x, y);
-            crate::app::alt_tab_close();
+            crate::app::alt_tab_close_at(x, y);
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) < 0;

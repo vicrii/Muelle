@@ -102,9 +102,9 @@ impl App {
         // While the dock animates, the frame loop renders once per display
         // refresh (`App::tick`); a 1000 Hz mouse would otherwise redo the
         // magnification and every visual about six times per frame.
-        if !self.is_animating() {
-            self.render()?;
-        }
+        // `render_pending` makes the frame loop (`App::tick`) draw the next
+        // frame, and it also wakes the loop when the dock was idle.
+        self.render_pending = true;
         self.aim_preview();
         Ok(())
     }

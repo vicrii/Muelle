@@ -331,8 +331,15 @@ pub fn active_providers_cached() -> ActiveProviders {
     };
     if scanned.elapsed() >= ACTIVE_CACHE_TTL && !ACTIVE_SCANNING.swap(true, Ordering::AcqRel) {
         thread::spawn(|| {
+            // Reset the flag even if the scan panics.
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    ACTIVE_SCANNING.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset;
             store_active(active_providers());
-            ACTIVE_SCANNING.store(false, Ordering::Release);
         });
     }
     active
@@ -870,6 +877,13 @@ fn configured_claude_accounts(home: Option<&Path>) -> Option<Vec<(String, PathBu
     claude_accounts_from(config.claude_accounts.as_deref()?, home)
 }
 
+/// The part after `~` when `dir` is exactly `~` or starts with `~/` or `~\`
+/// (so `~user` or `~backup` are ordinary names, not the home folder).
+fn expand_home_prefix(dir: &str) -> Option<&str> {
+    let rest = dir.strip_prefix('~')?;
+    (rest.is_empty() || rest.starts_with(['/', '\\'])).then(|| rest.trim_start_matches(['\\', '/']))
+}
+
 fn claude_accounts_from(
     accounts: &[muelle_config::ClaudeAccount],
     home: Option<&Path>,
@@ -881,8 +895,8 @@ fn claude_accounts_from(
             if dir.is_empty() {
                 return None;
             }
-            let path = match dir.strip_prefix('~') {
-                Some(rest) => home?.join(rest.trim_start_matches(['\\', '/'])),
+            let path = match expand_home_prefix(dir) {
+                Some(rest) => home?.join(rest),
                 None => PathBuf::from(dir),
             };
             Some((account.label.trim().to_owned(), path))
@@ -1731,6 +1745,25 @@ mod tests {
         );
         assert_eq!(claude_accounts_from(&[], Some(&home)), None);
         assert_eq!(claude_accounts_from(&[account("B", "")], Some(&home)), None);
+    }
+
+    #[test]
+    fn home_is_expanded_only_for_tilde_alone_or_followed_by_a_separator() {
+        assert_eq!(expand_home_prefix("~"), Some(""));
+        assert_eq!(expand_home_prefix("~/.claude"), Some(".claude"));
+        assert_eq!(expand_home_prefix(r"~\.claude"), Some(".claude"));
+        assert_eq!(expand_home_prefix("~backup"), None);
+        assert_eq!(expand_home_prefix("~user/x"), None);
+        assert_eq!(expand_home_prefix(r"D:\cfg"), None);
+        let home = PathBuf::from(r"C:\Users\x");
+        let account = muelle_config::ClaudeAccount {
+            label: "A".into(),
+            config_dir: "~backup".into(),
+        };
+        assert_eq!(
+            claude_accounts_from(&[account], Some(&home)),
+            Some(vec![("A".to_owned(), PathBuf::from("~backup"))])
+        );
     }
 
     #[test]
