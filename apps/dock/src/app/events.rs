@@ -203,7 +203,9 @@ pub fn alt_tab_step(delta: isize) {
             // folded group is still on screen above the switcher.
             app.close_preview();
             app.close_group_view();
-            let windows = app.tracker.list_with_workspaces(app.config.show_other_workspaces);
+            let windows = app
+                .tracker
+                .list_with_workspaces(app.config.show_other_workspaces);
             let icons = alt_tab_icons(app, &windows);
             match crate::alt_tab::AltTabView::show(&app.gfx, &windows, icons, delta) {
                 Ok(view) => app.alt_tab = view,
@@ -287,16 +289,37 @@ pub fn alt_tab_hover(x: i32, y: i32) {
     });
 }
 
-fn with_app_result<T>(
-    what: &str,
-    f: impl FnOnce(&mut App) -> Result<T>,
-) -> Option<T> {
+fn with_app_result<T>(what: &str, f: impl FnOnce(&mut App) -> Result<T>) -> Option<T> {
     let mut out = None;
     with_app(what, |app| {
         out = Some(f(app)?);
         Ok(())
     });
     out
+}
+
+/// Volume and mute of the default output (`None` without speakers).
+pub fn menu_bar_system_volume() -> Option<(u8, bool)> {
+    with_app_value("leer volumen", |app| {
+        Ok(app.menubar.as_mut().and_then(|bar| bar.system_volume()))
+    })
+}
+
+/// Sets the volume from the sound menu while it stays open; returns the new
+/// reading.
+pub fn menu_bar_set_system_volume(percent: u8) -> Option<(u8, bool)> {
+    with_app_value("ajustar volumen", |app| match &mut app.menubar {
+        Some(bar) => bar.set_system_volume(&app.gfx, percent),
+        None => Ok(None),
+    })
+}
+
+/// Mutes or unmutes from the sound menu; returns the new reading.
+pub fn menu_bar_toggle_system_mute() -> Option<(u8, bool)> {
+    with_app_value("silenciar", |app| match &mut app.menubar {
+        Some(bar) => bar.toggle_system_mute(&app.gfx),
+        None => Ok(None),
+    })
 }
 
 pub fn menu_bar_volume_press(x: f32, y: f32) {

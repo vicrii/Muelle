@@ -67,17 +67,16 @@ use windows::{
             WinRT::Composition::ICompositorDesktopInterop,
         },
         UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+            TrackMouseEvent,
         },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
-            IDC_ARROW, KillTimer, LoadCursorW,
-            PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-            WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
-            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+            KillTimer, LoadCursorW, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassW,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos,
+            WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+            WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::{BOOL, Interface, h, w},
@@ -3302,6 +3301,31 @@ impl MenuBar {
         self.apply_volume_reading(gfx, volume)
     }
 
+    /// Volume (0..=100) and mute of the default output, for the sound menu.
+    pub fn system_volume(&mut self) -> Option<(u8, bool)> {
+        let volume = self.audio.as_mut().and_then(AudioWatch::volume)?;
+        Some((volume.percent, volume.muted))
+    }
+
+    /// Sets the default output's volume from the sound menu, updates the bar
+    /// icon and returns the reading afterwards.
+    pub fn set_system_volume(&mut self, gfx: &Gfx, percent: u8) -> Result<Option<(u8, bool)>> {
+        if let Some(audio) = &mut self.audio {
+            audio.set_percent(percent)?;
+        }
+        self.audio_changed(gfx)?;
+        Ok(self.system_volume())
+    }
+
+    /// Mutes or unmutes the default output from the sound menu.
+    pub fn toggle_system_mute(&mut self, gfx: &Gfx) -> Result<Option<(u8, bool)>> {
+        if let Some(audio) = &mut self.audio {
+            audio.toggle_mute()?;
+        }
+        self.audio_changed(gfx)?;
+        Ok(self.system_volume())
+    }
+
     fn apply_volume_reading(&mut self, gfx: &Gfx, volume: Option<Volume>) -> Result<()> {
         self.status.volume = volume;
         if let Some(look) = &self.look
@@ -4460,7 +4484,13 @@ impl MenuBar {
                 items.push((symbol(&[(glyph, 1.0)])?, Action::Power));
             } else {
                 items.push((
-                    gfx.battery_brush(battery.percent, battery.charging, battery.saver, scale, ink)?,
+                    gfx.battery_brush(
+                        battery.percent,
+                        battery.charging,
+                        battery.saver,
+                        scale,
+                        ink,
+                    )?,
                     Action::Power,
                 ));
             }
@@ -5764,7 +5794,7 @@ impl MenuBar {
 }
 
 /// New volume after a wheel `delta` (120 per notch, 4 % per notch), 0..=100.
-fn wheel_volume(current: u8, delta: i16) -> u8 {
+pub(crate) fn wheel_volume(current: u8, delta: i16) -> u8 {
     let step = (i32::from(delta) * 4 / 120).clamp(-100, 100);
     let step = if step == 0 {
         i32::from(delta.signum())

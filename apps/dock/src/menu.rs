@@ -9,7 +9,7 @@
 
 use std::{
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -42,7 +42,7 @@ use windows::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 MAPVK_VK_TO_CHAR, MapVirtualKeyW, ReleaseCapture, SetCapture, VK_DOWN, VK_END,
-                VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_UP,
+                VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CS_DROPSHADOW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -56,8 +56,8 @@ use windows::{
                 TPM_TOPALIGN, TPM_VCENTERALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
                 TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
                 WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-                WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-                WM_XBUTTONDOWN, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+                WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+                WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
                 WS_EX_TOPMOST, WS_POPUP,
             },
         },
@@ -66,6 +66,8 @@ use windows::{
 };
 
 use windows_numerics::{Vector2, Vector3};
+
+use crate::menubar::glyph;
 
 use crate::gfx::{Gfx, Ink, LabelBrush};
 
@@ -81,7 +83,25 @@ pub enum MenuItem {
     /// The title of a section, such as a jump list's "Recent". Not selectable.
     Header(String),
     Separator,
+    /// A volume row: speaker (click to mute), draggable bar and percentage.
+    /// Changes call `on_change` live without closing the menu; it returns the
+    /// resulting `(percent, muted)` so the row follows what really happened.
+    Slider {
+        value: u8,
+        muted: bool,
+        on_change: SliderHandler,
+    },
 }
+
+/// What the user did on a [`MenuItem::Slider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderEvent {
+    /// New value, 0..=100.
+    Set(u8),
+    ToggleMute,
+}
+
+pub type SliderHandler = Arc<dyn Fn(SliderEvent) -> Option<(u8, bool)> + Send + Sync>;
 
 impl MenuItem {
     pub fn action(command: u32, label: impl Into<String>) -> Self {
@@ -232,6 +252,11 @@ const ARM_DELAY: Duration = Duration::from_millis(300);
 /// without telling (it then could not see clicks elsewhere to close).
 const FOCUS_TIMER: usize = 1;
 const CHECK_MARK: char = '\u{E73E}';
+/// Volume row: bar height, thumb size, gap between parts and wheel step (%).
+const SLIDER_TRACK: f32 = 4.0;
+const SLIDER_THUMB: f32 = 14.0;
+const SLIDER_GAP: f32 = 8.0;
+const SLIDER_STEP: u8 = 4;
 
 /// Set by the window procedure when the menu loses the focus or the mouse.
 static DISMISSED: AtomicBool = AtomicBool::new(false);
@@ -246,6 +271,32 @@ struct Row {
     /// The label in the theme's ink, and in white over the selection.
     normal: Option<Visual>,
     selected: Option<Visual>,
+    /// The volume row: focusable, but never highlighted nor chosen.
+    slider: bool,
+}
+
+/// The live parts of the volume row.
+struct SliderUi {
+    handler: SliderHandler,
+    value: u8,
+    muted: bool,
+    dragging: bool,
+    /// Horizontal range of the thumb's centre, and the icon's right edge.
+    left: f32,
+    right: f32,
+    icon_right: f32,
+    fill: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+    fill_brush: windows::UI::Composition::CompositionColorBrush,
+    thumb: ShapeVisual,
+    thumb_top: f32,
+    thumb_size: f32,
+    track_height: f32,
+    /// Speaker glyphs: mute, then the four levels.
+    speakers: Vec<Visual>,
+    percent_box: ContainerVisual,
+    percent_right: f32,
+    percent_top: f32,
+    digits: Vec<LabelBrush>,
 }
 
 struct Popup {
@@ -253,6 +304,7 @@ struct Popup {
     owner: HWND,
     _target: DesktopWindowTarget,
     rows: Vec<Row>,
+    slider: Option<SliderUi>,
     selection: ShapeVisual,
     width: f32,
     height: f32,
@@ -296,7 +348,7 @@ impl Popup {
                 _ => None,
             });
             labels.push(match item {
-                MenuItem::Separator | MenuItem::Header(_) => None,
+                MenuItem::Separator | MenuItem::Header(_) | MenuItem::Slider { .. } => None,
                 MenuItem::Action { label, .. } => {
                     let (text, _) = strip_mnemonic(label);
                     let normal = gfx.text_brush_sized(&text, scale, FONT, false, ink)?;
@@ -317,7 +369,7 @@ impl Popup {
             height += px(match item {
                 MenuItem::Separator => SEPARATOR,
                 MenuItem::Header(_) => HEADER,
-                MenuItem::Action { .. } => ROW,
+                MenuItem::Action { .. } | MenuItem::Slider { .. } => ROW,
             });
         }
 
@@ -346,6 +398,7 @@ impl Popup {
             rgba(0, 0, 0, 28)
         };
         let mut rows = Vec::with_capacity(items.len());
+        let mut slider = None;
         let mut top = px(PAD_Y);
         for ((item, label), header) in items.iter().zip(labels).zip(headers) {
             match (item, label) {
@@ -428,6 +481,7 @@ impl Popup {
                         height: row_height,
                         normal: Some(normal),
                         selected: Some(selected),
+                        slider: false,
                     });
                     top += row_height;
                 }
@@ -455,6 +509,38 @@ impl Popup {
                         height: row_height,
                         normal: None,
                         selected: None,
+                        slider: false,
+                    });
+                    top += row_height;
+                }
+                (
+                    MenuItem::Slider {
+                        value,
+                        muted,
+                        on_change,
+                    },
+                    _,
+                ) => {
+                    let row_height = px(ROW);
+                    slider = Some(SliderUi::build(
+                        gfx,
+                        &layers,
+                        on_change.clone(),
+                        (*value, *muted),
+                        (width, top, row_height),
+                        scale,
+                        ink,
+                        dark,
+                    )?);
+                    rows.push(Row {
+                        command: None,
+                        enabled: true,
+                        mnemonic: None,
+                        top,
+                        height: row_height,
+                        normal: None,
+                        selected: None,
+                        slider: true,
                     });
                     top += row_height;
                 }
@@ -476,6 +562,7 @@ impl Popup {
                         height: row_height,
                         normal: None,
                         selected: None,
+                        slider: false,
                     });
                     top += row_height;
                 }
@@ -534,6 +621,7 @@ impl Popup {
             owner,
             _target: target,
             rows,
+            slider,
             selection,
             width,
             height,
@@ -594,11 +682,20 @@ impl Popup {
                 // Only dismiss on focus change if another window took foreground
                 // (Windows can refuse SetForegroundWindow from a NOACTIVATE dock,
                 // leaving `self.previous` in front while SetCapture handles outside clicks).
-                if front != self.hwnd
-                    && front != self.previous
-                    && self.opened.elapsed() > ARM_DELAY
+                if front != self.hwnd && front != self.previous && self.opened.elapsed() > ARM_DELAY
                 {
                     return Handled::Close(None);
+                }
+                Handled::Yes
+            }
+            WM_MOUSEMOVE if own && self.slider.as_ref().is_some_and(|s| s.dragging) => {
+                self.slider_to_x(x);
+                Handled::Yes
+            }
+            WM_MOUSEWHEEL if self.slider.is_some() => {
+                let delta = (msg.wParam.0 >> 16) as u16 as i16;
+                if let Some(current) = self.slider.as_ref().map(|s| s.value) {
+                    self.slider_set(crate::menubar::wheel_volume(current, delta));
                 }
                 Handled::Yes
             }
@@ -617,14 +714,29 @@ impl Popup {
                     return Handled::Close(None);
                 }
                 self.armed = true;
+                if msg.message == WM_LBUTTONDOWN
+                    && let Some(index) = self.row_at(x, y)
+                    && self.rows[index].slider
+                {
+                    self.set_hot(Some(index));
+                    self.slider_press(x);
+                }
                 Handled::Yes
             }
             WM_LBUTTONUP | WM_RBUTTONUP if own => {
+                if let Some(slider) = &mut self.slider
+                    && std::mem::take(&mut slider.dragging)
+                {
+                    return Handled::Yes;
+                }
                 if !self.armed && self.opened.elapsed() < ARM_DELAY {
                     return Handled::Yes;
                 }
                 match self.row_at(x, y) {
-                    Some(index) => Handled::Close(self.rows[index].command),
+                    Some(index) => match self.rows[index].command {
+                        Some(command) => Handled::Close(Some(command)),
+                        None => Handled::Yes,
+                    },
                     None => Handled::Yes,
                 }
             }
@@ -638,8 +750,22 @@ impl Popup {
     fn key(&mut self, key: u16) -> Handled {
         match key {
             k if k == VK_ESCAPE.0 => Handled::Close(None),
+            k if k == VK_LEFT.0 || k == VK_RIGHT.0 => {
+                // Left/right move the volume row, which stays closed.
+                if let Some(current) = self.slider.as_ref().map(|s| s.value) {
+                    self.slider_set(step_percent(current, k == VK_RIGHT.0));
+                }
+                Handled::Yes
+            }
             k if k == VK_RETURN.0 || k == VK_SPACE.0 => match self.hot {
-                Some(index) => Handled::Close(self.rows[index].command),
+                Some(index) if self.rows[index].slider => {
+                    self.slider_toggle_mute();
+                    Handled::Yes
+                }
+                Some(index) => match self.rows[index].command {
+                    Some(command) => Handled::Close(Some(command)),
+                    None => Handled::Yes,
+                },
                 None => Handled::Yes,
             },
             k if k == VK_DOWN.0 => {
@@ -708,6 +834,43 @@ impl Popup {
         }
     }
 
+    /// A press on the volume row: the speaker mutes, the rest starts a drag.
+    fn slider_press(&mut self, x: f32) {
+        let on_icon = self.slider.as_ref().is_some_and(|s| x < s.icon_right);
+        if on_icon {
+            self.slider_toggle_mute();
+        } else {
+            if let Some(slider) = &mut self.slider {
+                slider.dragging = true;
+            }
+            self.slider_to_x(x);
+        }
+    }
+
+    fn slider_to_x(&mut self, x: f32) {
+        if let Some(slider) = &self.slider {
+            let percent = slider_percent(x, slider.left, slider.right);
+            self.slider_set(percent);
+        }
+    }
+
+    fn slider_set(&mut self, percent: u8) {
+        if let Some(slider) = &mut self.slider
+            && percent != slider.value
+        {
+            let result = (slider.handler)(SliderEvent::Set(percent));
+            slider.apply(result.unwrap_or((percent, slider.muted)));
+        }
+    }
+
+    fn slider_toggle_mute(&mut self) {
+        if let Some(slider) = &mut self.slider
+            && let Some(result) = (slider.handler)(SliderEvent::ToggleMute)
+        {
+            slider.apply(result);
+        }
+    }
+
     fn inside(&self, x: f32, y: f32) -> bool {
         x >= 0.0 && y >= 0.0 && x < self.width && y < self.height
     }
@@ -736,6 +899,9 @@ impl Popup {
         }
         self.hot = hot;
         match hot.and_then(|index| self.rows.get(index)) {
+            Some(row) if row.slider => {
+                let _ = self.selection.SetIsVisible(false);
+            }
             Some(row) => {
                 show(row, true);
                 let inset = (INSET * self.scale).round();
@@ -764,6 +930,218 @@ impl Popup {
                 let _ = SetForegroundWindow(self.previous);
             }
         }
+    }
+}
+
+impl SliderUi {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        gfx: &Gfx,
+        layers: &VisualCollection,
+        handler: SliderHandler,
+        (value, muted): (u8, bool),
+        (width, top, row_height): (f32, f32, f32),
+        scale: f32,
+        ink: Ink,
+        dark: bool,
+    ) -> Result<Self> {
+        let c = &gfx.compositor;
+        let px = |logical: f32| (logical * scale).round();
+
+        // Speaker glyphs: only the one for the current level is shown.
+        let slot = px(ICON);
+        let icon_left = px(INSET) + px(ICON_LEFT);
+        let mut speakers = Vec::with_capacity(5);
+        for symbol in std::iter::once(glyph::MUTE).chain(glyph::VOLUME) {
+            let mark = gfx.glyph_brush(&[(symbol, 1.0)], scale * 0.85, ink)?;
+            let group = c.CreateContainerVisual()?;
+            add_sprite(
+                &group.Children()?,
+                mark.brush.cast()?,
+                icon_left + ((slot - mark.width) / 2.0).round(),
+                top + ((row_height - mark.height) / 2.0).round(),
+                mark.width,
+                mark.height,
+            )?;
+            layers.InsertAtTop(&group)?;
+            speakers.push(group.cast::<Visual>()?);
+        }
+
+        // Percentage: digits and the sign are drawn once and recomposed.
+        let mut digits = Vec::with_capacity(11);
+        for text in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "%"] {
+            digits.push(gfx.text_brush_sized(text, scale, FONT, false, ink)?);
+        }
+        let widest = digits[..10].iter().fold(0.0_f32, |w, d| w.max(d.width));
+        let percent_width = widest * 3.0 + digits[10].width;
+        let percent_right = width - px(INSET) - px(SLIDER_GAP);
+        let percent_top = top + ((row_height - digits[0].height) / 2.0).round();
+        let percent_box = c.CreateContainerVisual()?;
+        layers.InsertAtTop(&percent_box)?;
+
+        // Bar between the icon and the percentage; the thumb's centre travels
+        // inside it so the thumb never leaves the menu.
+        let thumb_size = px(SLIDER_THUMB);
+        let left = icon_left + slot + px(SLIDER_GAP) + thumb_size / 2.0;
+        let right = (percent_right - percent_width - px(SLIDER_GAP) - thumb_size / 2.0).max(left);
+        let track_height = px(SLIDER_TRACK);
+        let track_top = top + ((row_height - track_height) / 2.0).round();
+        let rounded = |size: Vector2| -> Result<ShapeVisual> {
+            let shape = c.CreateShapeVisual()?;
+            shape.SetSize(size)?;
+            Ok(shape)
+        };
+
+        let track_color = if dark {
+            rgba(255, 255, 255, 56)
+        } else {
+            rgba(0, 0, 0, 40)
+        };
+        let track = rounded(Vector2::new(right - left, track_height))?;
+        let geometry = c.CreateRoundedRectangleGeometry()?;
+        geometry.SetSize(Vector2::new(right - left, track_height))?;
+        geometry.SetCornerRadius(Vector2::new(track_height / 2.0, track_height / 2.0))?;
+        let sprite = c.CreateSpriteShapeWithGeometry(&geometry)?;
+        sprite.SetFillBrush(&c.CreateColorBrushWithColor(track_color)?)?;
+        track.Shapes()?.Append(&sprite)?;
+        track.SetOffset(Vector3::new(left, track_top, 0.0))?;
+        layers.InsertAtTop(&track)?;
+
+        let fill_visual = rounded(Vector2::new(right - left, track_height))?;
+        let fill = c.CreateRoundedRectangleGeometry()?;
+        fill.SetSize(Vector2::new(0.0, track_height))?;
+        fill.SetCornerRadius(Vector2::new(track_height / 2.0, track_height / 2.0))?;
+        let fill_brush = c.CreateColorBrushWithColor(accent())?;
+        let sprite = c.CreateSpriteShapeWithGeometry(&fill)?;
+        sprite.SetFillBrush(&fill_brush)?;
+        fill_visual.Shapes()?.Append(&sprite)?;
+        fill_visual.SetOffset(Vector3::new(left, track_top, 0.0))?;
+        layers.InsertAtTop(&fill_visual)?;
+
+        let thumb = rounded(Vector2::new(thumb_size, thumb_size))?;
+        let knob = c.CreateRoundedRectangleGeometry()?;
+        knob.SetSize(Vector2::new(thumb_size, thumb_size))?;
+        knob.SetCornerRadius(Vector2::new(thumb_size / 2.0, thumb_size / 2.0))?;
+        let sprite = c.CreateSpriteShapeWithGeometry(&knob)?;
+        sprite.SetFillBrush(&c.CreateColorBrushWithColor(rgba(255, 255, 255, 255))?)?;
+        sprite.SetStrokeBrush(&c.CreateColorBrushWithColor(rgba(0, 0, 0, 56))?)?;
+        sprite.SetStrokeThickness(scale.max(1.0))?;
+        thumb.Shapes()?.Append(&sprite)?;
+        layers.InsertAtTop(&thumb)?;
+
+        let mut ui = Self {
+            handler,
+            value: u8::MAX,
+            muted: !muted,
+            dragging: false,
+            left,
+            right,
+            icon_right: icon_left + slot + px(SLIDER_GAP) / 2.0,
+            fill,
+            fill_brush,
+            thumb,
+            thumb_top: top + ((row_height - thumb_size) / 2.0).round(),
+            thumb_size,
+            track_height,
+            speakers,
+            percent_box,
+            percent_right,
+            percent_top,
+            digits,
+        };
+        ui.apply((value, muted));
+        Ok(ui)
+    }
+
+    /// Shows a new reading: bar, thumb, speaker and percentage.
+    fn apply(&mut self, (value, muted): (u8, bool)) {
+        let value = value.min(100);
+        if value != self.value {
+            let travel = self.right - self.left;
+            let x = travel * f32::from(value) / 100.0;
+            let _ = self.fill.SetSize(Vector2::new(x, self.track_height));
+            let _ = self.thumb.SetOffset(Vector3::new(
+                self.left + x - self.thumb_size / 2.0,
+                self.thumb_top,
+                0.0,
+            ));
+            self.draw_percent(value);
+        }
+        if value != self.value || muted != self.muted {
+            let shown = speaker_index(value, muted);
+            for (index, speaker) in self.speakers.iter().enumerate() {
+                let _ = speaker.SetIsVisible(index == shown);
+            }
+            let color = if muted {
+                rgba(142, 142, 147, 255)
+            } else {
+                accent()
+            };
+            let _ = self.fill_brush.SetColor(color);
+        }
+        self.value = value;
+        self.muted = muted;
+    }
+
+    /// "NN%" right-aligned in its box, from the pre-drawn digits.
+    fn draw_percent(&self, value: u8) {
+        let Ok(children) = self.percent_box.Children() else {
+            return;
+        };
+        let _ = children.RemoveAll();
+        let text = format!("{value}%");
+        let glyphs: Vec<&LabelBrush> = text
+            .chars()
+            .filter_map(|ch| match ch {
+                '%' => self.digits.get(10),
+                d => d.to_digit(10).and_then(|d| self.digits.get(d as usize)),
+            })
+            .collect();
+        let mut x = self.percent_right - glyphs.iter().map(|g| g.width).sum::<f32>();
+        for glyph in glyphs {
+            if let Ok(brush) = glyph.brush.cast() {
+                let _ = add_sprite(
+                    &children,
+                    brush,
+                    x,
+                    self.percent_top,
+                    glyph.width,
+                    glyph.height,
+                );
+            }
+            x += glyph.width;
+        }
+    }
+}
+
+/// Volume (0..=100) for a pointer at `x`, with the bar spanning `left..right`.
+fn slider_percent(x: f32, left: f32, right: f32) -> u8 {
+    let span = right - left;
+    if span <= 0.0 || !x.is_finite() {
+        return 0;
+    }
+    (((x - left) / span).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// One arrow-key step of the volume, 0..=100.
+fn step_percent(current: u8, up: bool) -> u8 {
+    if up {
+        current.saturating_add(SLIDER_STEP).min(100)
+    } else {
+        current.saturating_sub(SLIDER_STEP)
+    }
+}
+
+/// Which speaker glyph to show: 0 = muted, 1..=4 by level.
+fn speaker_index(value: u8, muted: bool) -> usize {
+    if muted {
+        return 0;
+    }
+    match value {
+        0 => 1,
+        1..=33 => 2,
+        34..=66 => 3,
+        _ => 4,
     }
 }
 
@@ -1015,6 +1393,16 @@ fn show_native(
                     0,
                     &HSTRING::from(title.replace('&', "&&")),
                 ),
+                MenuItem::Slider { value, muted, .. } => AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    &HSTRING::from(if *muted {
+                        "0 %".to_owned()
+                    } else {
+                        format!("{value} %")
+                    }),
+                ),
                 MenuItem::Action {
                     command,
                     label,
@@ -1200,6 +1588,29 @@ mod tests {
             let _ = DestroyWindow(owner);
         }
         result
+    }
+
+    #[test]
+    fn slider_percent_maps_position_and_clamps() {
+        assert_eq!(slider_percent(100.0, 100.0, 200.0), 0);
+        assert_eq!(slider_percent(150.0, 100.0, 200.0), 50);
+        assert_eq!(slider_percent(200.0, 100.0, 200.0), 100);
+        assert_eq!(slider_percent(-40.0, 100.0, 200.0), 0);
+        assert_eq!(slider_percent(900.0, 100.0, 200.0), 100);
+        assert_eq!(slider_percent(f32::NAN, 100.0, 200.0), 0);
+        assert_eq!(slider_percent(10.0, 50.0, 50.0), 0);
+    }
+
+    #[test]
+    fn slider_steps_and_speaker_stay_in_range() {
+        assert_eq!(step_percent(98, true), 100);
+        assert_eq!(step_percent(2, false), 0);
+        assert_eq!(step_percent(50, true), 54);
+        assert_eq!(speaker_index(80, true), 0);
+        assert_eq!(speaker_index(0, false), 1);
+        assert_eq!(speaker_index(20, false), 2);
+        assert_eq!(speaker_index(50, false), 3);
+        assert_eq!(speaker_index(100, false), 4);
     }
 
     #[test]

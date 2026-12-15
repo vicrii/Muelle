@@ -20,7 +20,10 @@ use super::{
     CMD_RUN_AS_ADMIN, CMD_SETTINGS, CMD_SHOW_DESKTOP, CMD_TASK_MANAGER, CMD_TASKBAR_SETTINGS,
     CMD_TOGGLE_HIDING, CMD_TOGGLE_PIN, CMD_UNGROUP, CMD_WINDOW, MAIN_WINDOW, MENU_TITLE_CHARS,
     MENU_WINDOWS, MenuRequest, MenuTarget, Outside, Role, Stage,
-    events::menu_bar_refresh,
+    events::{
+        menu_bar_refresh, menu_bar_set_system_volume, menu_bar_system_volume,
+        menu_bar_toggle_system_mute,
+    },
     lifecycle::{main_window, request_quit},
     preferences::{
         explorer_id, fixed_item_preference, forget_shortcuts_folder, hide_fixed_item, save_settings,
@@ -121,18 +124,32 @@ pub(super) fn run_outside(outside: Outside) {
             use muelle_shell::audio_devices;
             let devices = audio_devices::list_output_devices();
             const SETTINGS: u32 = u32::MAX;
-            let mut items: Vec<MenuItem> = devices
-                .iter()
-                .enumerate()
-                .map(|(index, dev)| MenuItem::Action {
-                    command: index as u32 + 1,
-                    label: dev.name.replace('&', "&&"),
-                    checked: dev.is_default,
-                    enabled: true,
-                    icon: None,
-                })
-                .collect();
-            if !items.is_empty() {
+            let mut items: Vec<MenuItem> = Vec::new();
+            // Volume of the default output on top, adjustable while open.
+            if let Some((value, muted)) = menu_bar_system_volume() {
+                items.push(MenuItem::Slider {
+                    value,
+                    muted,
+                    on_change: std::sync::Arc::new(|event| match event {
+                        menu::SliderEvent::Set(percent) => menu_bar_set_system_volume(percent),
+                        menu::SliderEvent::ToggleMute => menu_bar_toggle_system_mute(),
+                    }),
+                });
+                items.push(MenuItem::Separator);
+            }
+            items.extend(
+                devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, dev)| MenuItem::Action {
+                        command: index as u32 + 1,
+                        label: dev.name.replace('&', "&&"),
+                        checked: dev.is_default,
+                        enabled: true,
+                        icon: None,
+                    }),
+            );
+            if !devices.is_empty() {
                 items.push(MenuItem::Separator);
             }
             items.push(MenuItem::action(SETTINGS, text().sound_settings));
