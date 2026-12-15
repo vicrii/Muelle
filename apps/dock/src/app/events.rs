@@ -248,8 +248,16 @@ pub fn alt_tab_close() {
     with_app("alt+tab cerrar", |app| {
         if let Some(hwnd) = app.alt_tab.as_ref().and_then(|v| v.selected_hwnd()) {
             muelle_shell::tracker::request_close_window(hwnd);
-            app.alt_tab = None;
-            crate::alt_tab::set_inactive();
+            // Keep the switcher open on the next window; only an empty list
+            // (or a failed rebuild) closes it and releases the keyboard hook.
+            let empty = match app.alt_tab.as_mut() {
+                Some(view) => view.remove_selected(&app.gfx).unwrap_or(true),
+                None => true,
+            };
+            if empty {
+                app.alt_tab = None;
+                crate::alt_tab::set_inactive();
+            }
         }
         Ok(())
     });
@@ -287,7 +295,13 @@ pub fn menu_bar_volume_press(x: f32, y: f32) {
 
 pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
     with_app_value("desplazar uso de IA", |app| match &mut app.menubar {
-        Some(bar) => bar.scroll_usage_at(point, delta),
+        Some(bar) => {
+            if bar.scroll_volume_at(&app.gfx, point, delta)? {
+                Ok(true)
+            } else {
+                bar.scroll_usage_at(point, delta)
+            }
+        }
         None => Ok(false),
     })
 }

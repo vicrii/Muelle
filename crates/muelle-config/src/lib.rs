@@ -173,10 +173,25 @@ pub struct Config {
     /// menu, with a submenu for each folder inside, like a Windows 10 taskbar
     /// toolbar. Only one: the user arranges the folder as they like.
     pub shortcuts_folder: Option<String>,
+    /// Claude accounts whose plan usage the menu bar shows. `None` (absent
+    /// from the file) keeps the built-in pair: `~/.claude` as "CL" and
+    /// `~/.claude-z01p` as "CZ".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_accounts: Option<Vec<ClaudeAccount>>,
     // Retired switches, whose saved values are ignored: the attention
     // indicator follows Windows' own "Show badges on taskbar apps"; icons
     // always bounce for attention; window previews always have a close
     // button.
+}
+
+/// One Claude account for the AI usage readout: the short tag shown before
+/// its windows and the folder holding its `.credentials.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeAccount {
+    pub label: String,
+    pub config_dir: String,
 }
 
 /// Forecast location and display preferences.
@@ -481,6 +496,7 @@ impl Default for Config {
             appearance: Appearance::Auto,
             menu_bar_appearance: None,
             shortcuts_folder: None,
+            claude_accounts: None,
         }
     }
 }
@@ -655,7 +671,29 @@ mod tests {
     }
 
     #[test]
-    fn other_workspaces_are_opt_in_and_preserved_when_saving() -> Result<(), serde_json::Error> {
+    fn claude_accounts_are_optional_and_round_trip() -> Result<(), serde_json::Error> {
+        let legacy: Config = serde_json::from_str("{}")?;
+        assert_eq!(legacy.claude_accounts, None);
+        // Absent stays absent when saved, so existing files are not changed.
+        assert!(
+            serde_json::to_value(&legacy)?
+                .get("claudeAccounts")
+                .is_none()
+        );
+        let config: Config = serde_json::from_str(
+            r#"{"claudeAccounts":[{"label":"AB","configDir":"C:\\Users\\x\\.claude-ab"}]}"#,
+        )?;
+        let accounts = config.claude_accounts.clone().unwrap_or_default();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].label, "AB");
+        assert_eq!(accounts[0].config_dir, r"C:\Users\x\.claude-ab");
+        let restored: Config = serde_json::from_str(&serde_json::to_string(&config)?)?;
+        assert_eq!(restored.claude_accounts, config.claude_accounts);
+        Ok(())
+    }
+
+    #[test]
+    fn other_workspaces_are_opt_in_and_preserved_when_saving()-> Result<(), serde_json::Error> {
         let legacy: Config = serde_json::from_str("{}")?;
         assert!(!legacy.show_other_workspaces);
         let enabled: Config = serde_json::from_str(r#"{"showOtherWorkspaces":true}"#)?;

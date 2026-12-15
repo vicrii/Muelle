@@ -860,7 +860,61 @@ fn fetch_claude_account(client: &Client, root: &Path, prefix: Option<&str>) -> P
     }
 }
 
+/// Accounts from `claudeAccounts` in the settings, as (label, folder). `None`
+/// when the setting is absent or has no usable entry, which keeps the
+/// built-in `~/.claude` + `~/.claude-z01p` behavior.
+fn configured_claude_accounts(home: Option<&Path>) -> Option<Vec<(String, PathBuf)>> {
+    let config = muelle_config::load(&muelle_config::default_path())
+        .ok()
+        .flatten()?;
+    claude_accounts_from(config.claude_accounts.as_deref()?, home)
+}
+
+fn claude_accounts_from(
+    accounts: &[muelle_config::ClaudeAccount],
+    home: Option<&Path>,
+) -> Option<Vec<(String, PathBuf)>> {
+    let list: Vec<(String, PathBuf)> = accounts
+        .iter()
+        .filter_map(|account| {
+            let dir = account.config_dir.trim();
+            if dir.is_empty() {
+                return None;
+            }
+            let path = match dir.strip_prefix('~') {
+                Some(rest) => home?.join(rest.trim_start_matches(['\\', '/'])),
+                None => PathBuf::from(dir),
+            };
+            Some((account.label.trim().to_owned(), path))
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+fn fetch_claude_accounts(client: &Client, accounts: &[(String, PathBuf)]) -> ProviderUsage {
+    let mut combined = Vec::new();
+    let mut all_sign_in = true;
+    for (label, root) in accounts {
+        let prefix = (!label.is_empty()).then_some(label.as_str());
+        let usage = fetch_claude_account(client, root, prefix);
+        all_sign_in &= usage.state == State::SignIn;
+        if usage.state == State::Ready {
+            combined.extend(usage.windows);
+        }
+    }
+    if !combined.is_empty() {
+        ready(combined)
+    } else if all_sign_in {
+        sign_in()
+    } else {
+        unavailable()
+    }
+}
+
 fn fetch_claude(client: &Client) -> ProviderUsage {
+    if let Some(accounts) = configured_claude_accounts(home().as_deref()) {
+        return fetch_claude_accounts(client, &accounts);
+    }
     let primary = env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| home().map(|path| path.join(".claude")));
@@ -1656,6 +1710,28 @@ fn parse_codex(value: &Value) -> Vec<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_claude_accounts_skip_blank_folders_and_expand_home() {
+        let account = |label: &str, dir: &str| muelle_config::ClaudeAccount {
+            label: label.into(),
+            config_dir: dir.into(),
+        };
+        let home = PathBuf::from(r"C:\Users\x");
+        let list = claude_accounts_from(
+            &[account("A", "~/.claude-a"), account("B", "  "), account("C", r"D:\cfg")],
+            Some(&home),
+        );
+        assert_eq!(
+            list,
+            Some(vec![
+                ("A".to_owned(), home.join(".claude-a")),
+                ("C".to_owned(), PathBuf::from(r"D:\cfg")),
+            ])
+        );
+        assert_eq!(claude_accounts_from(&[], Some(&home)), None);
+        assert_eq!(claude_accounts_from(&[account("B", "")], Some(&home)), None);
+    }
 
     #[test]
     fn reveal_refresh_requires_stale_active_data_and_respects_retry_interval() {

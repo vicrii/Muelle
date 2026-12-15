@@ -622,6 +622,28 @@ impl AltTabView {
         self.selected_hwnd()
     }
 
+    /// Drops the selected entry (its window was asked to close) and keeps the
+    /// switcher open on the next one. Returns `true` when no entry is left.
+    pub fn remove_selected(&mut self, gfx: &Gfx) -> Result<bool> {
+        if self.selected >= self.entries.len() {
+            return Ok(self.entries.is_empty());
+        }
+        self.entries.remove(self.selected);
+        if self.entries.is_empty() {
+            return Ok(true);
+        }
+        // The next entry slides into the same slot; at the end, wrap to the last.
+        self.selected = self.selected.min(self.entries.len() - 1);
+        // Header cards belong to the old tree: draw them again on demand.
+        self.headers = (0..self.entries.len()).map(|_| None).collect();
+        self.highlight_placed = false;
+        let width = (PANEL_W * self.scale).round();
+        let height = (PANEL_H * self.scale).round();
+        self.build_tree(gfx, width, height)?;
+        self.update_selection(gfx)?;
+        Ok(false)
+    }
+
     pub fn selected_hwnd(&self) -> Option<isize> {
         self.entries.get(self.selected).map(|e| e.hwnd)
     }

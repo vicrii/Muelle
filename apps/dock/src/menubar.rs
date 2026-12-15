@@ -5598,6 +5598,30 @@ impl MenuBar {
         self.paint_volume_preview(gfx)
     }
 
+    /// Wheel over the speaker icon: +-4 % per notch. Returns whether the wheel
+    /// was consumed.
+    pub fn scroll_volume_at(&mut self, gfx: &Gfx, point: POINT, delta: i16) -> Result<bool> {
+        if delta == 0 || !self.status_shown() {
+            return Ok(false);
+        }
+        let (x, y) = (
+            (point.x - self.bounds.left) as f32,
+            (point.y - self.bounds.top) as f32,
+        );
+        if self.action_anchor(x, y, Action::Sound).is_none() {
+            return Ok(false);
+        }
+        let Some(current) = self.audio.as_mut().and_then(AudioWatch::volume) else {
+            return Ok(false);
+        };
+        let next = wheel_volume(current.percent, delta);
+        if let Some(audio) = &mut self.audio {
+            audio.set_percent(next)?;
+        }
+        self.audio_changed(gfx)?;
+        Ok(true)
+    }
+
     pub fn scroll_usage_at(&mut self, point: POINT, delta: i16) -> Result<bool> {
         if !self.visible || (self.auto_hide && !self.revealed) || delta == 0 {
             return Ok(false);
@@ -5719,6 +5743,17 @@ impl MenuBar {
         self.volume_target = None;
         Ok(true)
     }
+}
+
+/// New volume after a wheel `delta` (120 per notch, 4 % per notch), 0..=100.
+fn wheel_volume(current: u8, delta: i16) -> u8 {
+    let step = (i32::from(delta) * 4 / 120).clamp(-100, 100);
+    let step = if step == 0 {
+        i32::from(delta.signum())
+    } else {
+        step
+    };
+    (i32::from(current) + step).clamp(0, 100) as u8
 }
 
 fn volume_percent(span: VolumeTrack, y: f32) -> u8 {
@@ -7140,6 +7175,17 @@ impl Drop for MenuBar {
 #[cfg(test)]
 mod island_tests {
     use super::*;
+
+    #[test]
+    fn wheel_volume_moves_four_percent_per_notch_within_bounds() {
+        assert_eq!(wheel_volume(50, 120), 54);
+        assert_eq!(wheel_volume(50, -120), 46);
+        assert_eq!(wheel_volume(98, 120), 100);
+        assert_eq!(wheel_volume(2, -120), 0);
+        assert_eq!(wheel_volume(50, 240), 58);
+        assert_eq!(wheel_volume(50, 30), 51); // smooth wheels: proportional
+        assert_eq!(wheel_volume(50, -10), 49); // never a dead notch
+    }
 
     #[test]
     #[ignore = "Requires Windows desktop composition"]
