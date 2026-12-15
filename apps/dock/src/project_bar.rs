@@ -4,7 +4,9 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::Path,
+    sync::atomic::{AtomicU32, Ordering},
     thread,
 };
 
@@ -27,15 +29,20 @@ use windows::{
             OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
             SetBkMode, SetTextColor, TRANSPARENT,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            LibraryLoader::GetModuleHandleW,
+            Threading::GetCurrentThreadId,
+        },
+        UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         UI::WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DispatchMessageW,
             DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetMessageW, HICON,
             HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICON_SMALL2, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
-            MSG, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            KillTimer, MSG, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
             SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
             WM_ERASEBKGND, WM_GETICON, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-            WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::w,
@@ -44,6 +51,10 @@ use windows::{
 const BAR_HEIGHT: f32 = 40.0;
 const REFRESH_TIMER: usize = 1;
 const REFRESH_MS: u32 = 350;
+/// While the Proyectos style is off the thread only checks the setting.
+const IDLE_REFRESH_MS: u32 = 2_000;
+/// Id of the bar's thread, for `stop`.
+static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 const APPBAR_MSG: u32 = WM_APP + 40;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -169,10 +180,33 @@ struct BarState {
     light: bool,
     visible: bool,
     screen: RECT,
+    /// Kept between refreshes so the app ids stay cached.
+    tracker: WindowTracker,
+    /// Window icons by window: `WM_GETICON` blocks for up to 30 ms each.
+    icons: HashMap<isize, Option<HICON>>,
+    /// Whether `TrackMouseEvent(TME_LEAVE)` is armed for the pointer.
+    tracking: bool,
+    /// Whether the timer runs at `REFRESH_MS` (true) or `IDLE_REFRESH_MS`.
+    fast: bool,
+    /// What the last paint showed, to skip repaints that would not change.
+    painted: Option<String>,
 }
 
 thread_local! {
     static BAR: RefCell<Option<BarState>> = const { RefCell::new(None) };
+}
+
+/// Ends the bar's thread: its message loop stops, the AppBar space is
+/// returned (`ABM_REMOVE`) and COM is released.
+#[allow(dead_code)]
+pub fn stop() {
+    let thread = THREAD_ID.swap(0, Ordering::AcqRel);
+    if thread != 0 {
+        // SAFETY: Posting a scalar message to a thread queue created by `run_thread`.
+        unsafe {
+            let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn start() {
@@ -182,6 +216,18 @@ pub fn start() {
 }
 
 fn run_thread() {
+    // The tracker identifies Store apps through the shell's property store,
+    // which needs COM on this thread.
+    // SAFETY: Paired with `CoUninitialize` at the end of the thread.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    run_bar();
+    if com {
+        // SAFETY: Balances the successful `CoInitializeEx` above.
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn run_bar() {
     let Ok(hwnd) = create_window() else {
         return;
     };
@@ -198,11 +244,18 @@ fn run_thread() {
             light: false,
             visible: false,
             screen: RECT::default(),
+            tracker: WindowTracker::default(),
+            icons: HashMap::new(),
+            tracking: false,
+            fast: true,
+            painted: None,
         });
     });
 
+    // SAFETY: A timer on our own window; the first tick may slow it down.
     unsafe {
         SetTimer(Some(hwnd), REFRESH_TIMER, REFRESH_MS, None);
+        THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
     }
 
     let mut msg = MSG::default();
@@ -211,6 +264,14 @@ fn run_thread() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let _ = KillTimer(Some(hwnd), REFRESH_TIMER);
+    }
+    // Dropping the state releases the AppBar (ABM_REMOVE) on this thread.
+    let state = BAR.with(|cell| cell.borrow_mut().take());
+    drop(state);
+    // SAFETY: The window belongs to this thread.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
     }
 }
 
@@ -266,6 +327,16 @@ unsafe extern "system" fn wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             BAR.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
+                    if !state.tracking {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: state.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        // SAFETY: `track` describes our live window.
+                        state.tracking = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+                    }
                     state.on_hover(x, y);
                 }
             });
@@ -274,6 +345,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             BAR.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.tracking = false;
                     if state.hovered.take().is_some() {
                         unsafe {
                             let _ = InvalidateRect(Some(state.hwnd), None, false);
@@ -323,9 +395,25 @@ enum ClickAction {
 }
 
 impl BarState {
+    /// Sets the refresh period: fast while the bar shows, slow while it only
+    /// waits for the Proyectos style to be turned on.
+    fn set_fast(&mut self, fast: bool) {
+        if self.fast != fast {
+            self.fast = fast;
+            let ms = if fast { REFRESH_MS } else { IDLE_REFRESH_MS };
+            // SAFETY: Re-arms the timer of our own window.
+            unsafe {
+                SetTimer(Some(self.hwnd), REFRESH_TIMER, ms, None);
+            }
+        }
+    }
+
     fn sync(&mut self) {
         let should_show = crate::appearance::is_proyectos();
+        self.set_fast(should_show);
         if !should_show {
+            self.icons.clear();
+            self.painted = None;
             if self.visible {
                 self.visible = false;
                 self.appbar = None;
@@ -358,6 +446,7 @@ impl BarState {
         let y = monitor.screen.bottom - height;
 
         if !self.visible || self.screen != monitor.screen {
+            self.painted = None;
             self.screen = monitor.screen;
             if self.appbar.is_none() {
                 self.appbar = AppBar::register(self.hwnd, APPBAR_MSG);
@@ -380,12 +469,12 @@ impl BarState {
         }
 
         // Refresh open windows
-        let mut wt = WindowTracker::default();
-        let windows = wt.list();
+        let windows = self.tracker.list();
         let fg = tracker::foreground_window();
 
         let mut counts = [0usize; 4];
         let mut items = Vec::new();
+        let mut seen = Vec::with_capacity(windows.len());
 
         for w in windows {
             let title = tracker::title(w.hwnd);
@@ -401,11 +490,17 @@ impl BarState {
                     launch_id: None,
                     label: short_label(&w.app_id, &title),
                     project: proj,
-                    icon: window_icon(HWND(w.hwnd as *mut _)),
+                    icon: *self
+                        .icons
+                        .entry(w.hwnd)
+                        .or_insert_with(|| window_icon(HWND(w.hwnd as *mut _))),
                     focused: w.hwnd == fg,
                 });
             }
+            seen.push(w.hwnd);
         }
+        // Forget the icons of windows that are gone.
+        self.icons.retain(|hwnd, _| seen.contains(hwnd));
 
         // Always keep Explorer & Task Manager quick-accessible if not already listed
         let has_explorer = items
@@ -426,9 +521,39 @@ impl BarState {
         self.counts = counts;
         self.items = items;
         self.compute_layout(width, height);
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        // Repaint only when what is drawn changed (the clock changes by the
+        // minute); hover and clicks invalidate on their own.
+        let signature = self.signature();
+        if self.painted.as_ref() != Some(&signature) {
+            self.painted = Some(signature);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
+    }
+
+    fn signature(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "{:?}|{:?}|{}|{}|{}|{:?}|",
+            self.active_tab,
+            self.counts,
+            self.scale,
+            self.light,
+            Local::now().format("%H:%M"),
+            self.screen.right - self.screen.left,
+        );
+        for item in &self.items {
+            let _ = write!(
+                text,
+                "{:?}/{}/{}/{};",
+                item.hwnd,
+                item.label,
+                item.focused,
+                item.icon.is_some()
+            );
+        }
+        text
     }
 
     fn compute_layout(&mut self, width: i32, height: i32) {

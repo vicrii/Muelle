@@ -21,6 +21,7 @@ pub(super) const TEXT: Strings = Strings {
     show_desktop: "डेस्कटॉप दिखाएँ",
     task_manager: "टास्क मैनेजर",
     taskbar_settings: "टास्कबार सेटिंग्स",
+    sound_settings: "साउंड सेटिंग्स…",
     usage_title: "AI उपयोग",
     usage_refresh: "रीफ़्रेश करें",
     usage_refreshing: "रीफ़्रेश हो रहा है…",

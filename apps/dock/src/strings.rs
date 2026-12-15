@@ -37,6 +37,7 @@ pub struct Strings {
     pub show_desktop: &'static str,
     pub task_manager: &'static str,
     pub taskbar_settings: &'static str,
+    pub sound_settings: &'static str,
     pub usage_title: &'static str,
     pub usage_refresh: &'static str,
     pub usage_refreshing: &'static str,

@@ -22,6 +22,10 @@ const DWELL: Duration = Duration::from_millis(250);
 const MENU_DWELL: Duration = Duration::from_millis(150);
 const EDGE_DEPTH: i32 = 2;
 const SAMPLE_MS: u32 = 80;
+/// Sampling period once the pointer has stayed put for `IDLE_AFTER`. A move
+/// is noticed at the next tick and brings the fast period back.
+const IDLE_SAMPLE_MS: u32 = 160;
+const IDLE_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
@@ -200,9 +204,23 @@ impl EdgeWatch {
                         return;
                     }
                     let _ = sender.send(Ok(GetCurrentThreadId()));
+                    let mut last = None;
+                    let mut still_since = Instant::now();
+                    let mut idle = false;
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         if msg.message == WM_TIMER {
-                            sample_cursor();
+                            let point = sample_cursor();
+                            let key = point.map(|point| (point.x, point.y));
+                            if key != last {
+                                last = key;
+                                still_since = Instant::now();
+                            }
+                            let now_idle = still_since.elapsed() >= IDLE_AFTER;
+                            if now_idle != idle {
+                                idle = now_idle;
+                                let ms = if idle { IDLE_SAMPLE_MS } else { SAMPLE_MS };
+                                let _ = SetTimer(None, timer, ms, None);
+                            }
                         }
                     }
                     let _ = KillTimer(None, timer);
@@ -243,11 +261,11 @@ impl Drop for EdgeWatch {
     }
 }
 
-fn sample_cursor() {
+fn sample_cursor() -> Option<POINT> {
     let mut point = POINT::default();
     // SAFETY: The output is live and this thread only reads cursor position.
     if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return;
+        return None;
     }
     let window = EDGES.try_lock().ok().and_then(|mut edges| {
         (edges.window != 0 && edges.observe(point, Instant::now())).then_some(edges.window)
@@ -258,6 +276,7 @@ fn sample_cursor() {
             let _ = PostMessageW(Some(HWND(window as *mut _)), CHANGED, WPARAM(0), LPARAM(0));
         }
     }
+    Some(point)
 }
 #[cfg(test)]
 mod tests {

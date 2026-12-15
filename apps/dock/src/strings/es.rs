@@ -41,6 +41,7 @@ pub(super) const TEXT: Strings = Strings {
     show_desktop: "Mostrar &escritorio",
     task_manager: "Administrador de &tareas",
     taskbar_settings: "Configuración de la barra de &tareas",
+    sound_settings: "Configuración de sonido…",
     usage_title: "Uso de IA",
     usage_refresh: "Actualizar",
     usage_refreshing: "Actualizando…",

@@ -21,6 +21,7 @@ pub(super) const TEXT: Strings = Strings {
     show_desktop: "显示桌面",
     task_manager: "任务管理器",
     taskbar_settings: "任务栏设置",
+    sound_settings: "声音设置…",
     usage_title: "AI 用量",
     usage_refresh: "刷新",
     usage_refreshing: "正在刷新…",
