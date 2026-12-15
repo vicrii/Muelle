@@ -11,7 +11,7 @@ use muelle_core::{
 };
 use muelle_shell::{
     appbar::Edge,
-    power, recycle_bin,
+    power, recycle_bin, tracker,
     system::{animations_enabled, primary_monitor},
 };
 use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::SetTimer};
@@ -26,6 +26,32 @@ use super::{
 };
 
 impl App {
+    /// Tells the scene which slot holds the foreground app (its indicator
+    /// becomes the long accent pill). Cheap: no rebuild, no preview closing.
+    pub(super) fn sync_focus(&mut self) -> Result<()> {
+        let foreground = tracker::foreground_window();
+        let front_app = self
+            .windows
+            .iter()
+            .find(|window| window.hwnd == foreground && !window.minimized)
+            .map(|window| window.app_id.as_str());
+        let focused: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                front_app.is_some_and(|app| {
+                    entry.running
+                        && (entry.id.as_deref() == Some(app)
+                            || entry.members.iter().any(|member| member == app))
+                })
+            })
+            .collect();
+        if let Some(stage) = &mut self.stage {
+            stage.scene.set_focused(&focused)?;
+        }
+        Ok(())
+    }
+
     /// List of items: apps, recents, Downloads, and recycle bin, separated into
     /// sections as in macOS.
     pub(super) fn current_entries(&self) -> Vec<Entry> {
@@ -442,6 +468,7 @@ impl App {
             layout: dock,
         };
         self.stage = Some(stage);
+        self.sync_focus()?;
         self.update_smart_hiding()?;
         self.sync_badge_visuals()?;
         self.place_windows()?;

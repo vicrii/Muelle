@@ -133,6 +133,29 @@ impl Thumbnails {
             .then_some(destination)
     }
 
+    /// Fits the preview centered in `slot`, both ways, so wide windows leave
+    /// the same gap above and below.
+    pub fn place_preview_centered(&mut self, hwnd: isize, slot: RECT, opacity: u8) -> Option<RECT> {
+        let thumbnail = self.live.get_mut(&hwnd)?;
+        let (w, h) = thumbnail.fit(
+            (slot.right - slot.left) as f32,
+            (slot.bottom - slot.top) as f32,
+        );
+        let w = w.round().max(1.0) as i32;
+        let h = h.round().max(1.0) as i32;
+        let left = slot.left + ((slot.right - slot.left) - w) / 2;
+        let top = slot.top + ((slot.bottom - slot.top) - h) / 2;
+        let destination = RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        thumbnail
+            .update(destination, opacity)
+            .then_some(destination)
+    }
+
     #[cfg(test)]
     pub(crate) fn placed_bounds(&self, hwnd: isize) -> Option<RECT> {
         self.live.get(&hwnd)?.placed.map(|(bounds, _)| bounds)

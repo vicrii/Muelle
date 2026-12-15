@@ -595,6 +595,7 @@ impl App {
         // Refresh their order so the next dock activation selects the actual
         // most recently used window rather than a stale group leader.
         let attention_changed = self.read_windows();
+        self.sync_focus()?;
         #[cfg(feature = "recover-browser-z-order")]
         tracker::recover_browser_z_order(&self.windows, foreground);
         self.update_fullscreen()?;

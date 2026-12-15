@@ -548,6 +548,9 @@ impl App {
         if self.preview.as_ref().is_some_and(|p| p.is_opening()) {
             let _ = self.preview.as_mut().map(|p| p.tick());
         }
+        if let Some(view) = self.group_view.as_mut().filter(|v| v.is_opening()) {
+            let _ = view.update();
+        }
         self.render()?;
         Ok(restore.map(|hwnd| Outside::Activate(vec![hwnd])))
     }
@@ -619,5 +622,6 @@ impl App {
             || !self.bounces.is_empty()
             || !self.flights.is_empty()
             || self.preview.as_ref().is_some_and(|p| p.is_opening())
+            || self.group_view.as_ref().is_some_and(|v| v.is_opening())
     }
 }

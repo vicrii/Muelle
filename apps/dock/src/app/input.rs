@@ -99,7 +99,12 @@ impl App {
         // the mouse cancels the request, and without it the dock would
         // never hear the pointer leave and stay magnified.
         self.track_leave()?;
-        self.render()?;
+        // While the dock animates, the frame loop renders once per display
+        // refresh (`App::tick`); a 1000 Hz mouse would otherwise redo the
+        // magnification and every visual about six times per frame.
+        if !self.is_animating() {
+            self.render()?;
+        }
         self.aim_preview();
         Ok(())
     }

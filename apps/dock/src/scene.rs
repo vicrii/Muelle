@@ -19,7 +19,7 @@ use windows::{
         Color,
         Composition::{
             CompositionBrush, CompositionColorSpace, CompositionRoundedRectangleGeometry,
-            CompositionStretch, CompositionSurfaceBrush, ContainerVisual, ShapeVisual,
+            CompositionSpriteShape, CompositionStretch, CompositionSurfaceBrush, ContainerVisual, ShapeVisual,
             SpriteVisual, Visual,
         },
     },
@@ -181,7 +181,7 @@ impl Theme {
                     } else {
                         rgba(0, 0, 0, 140)
                     },
-                    indicator: FILO_ACCENT,
+                    indicator: filo_accent(),
                 }
             }
         }
@@ -422,8 +422,57 @@ impl GlassSurface {
 
 /// Outline of the icon a dragged app would join in a group.
 const MERGE_ACCENT: Color = rgba(80, 150, 255, 230);
-/// Indigo accent for the Filo dock style (`#6E74F2`).
-const FILO_ACCENT: Color = rgba(110, 116, 242, 255);
+/// Indigo accent for the Filo dock style (`#6E74F2`), used when Windows
+/// does not report an accent color.
+pub(crate) const FILO_ACCENT: Color = rgba(110, 116, 242, 255);
+
+/// The accent color chosen in Windows Settings; indigo when unavailable.
+pub(crate) fn filo_accent() -> Color {
+    muelle_shell::system::accent_color().map_or(FILO_ACCENT, |[r, g, b]| rgba(r, g, b, 255))
+}
+
+/// Filo's running indicator: a long accent pill for the active app, a short
+/// neutral one for the other open apps.
+struct Pill {
+    geometry: CompositionRoundedRectangleGeometry,
+    shape: CompositionSpriteShape,
+    active: CompositionBrush,
+    idle: CompositionBrush,
+    focused: bool,
+}
+impl Pill {
+    /// `width`×`height` is the indicator's full (active) box.
+    fn set_focused(
+        &mut self,
+        focused: bool,
+        width: f32,
+        height: f32,
+        scale: f32,
+        vertical: bool,
+    ) -> Result<()> {
+        if self.focused == focused {
+            return Ok(());
+        }
+        self.focused = focused;
+        let along = if vertical { height } else { width };
+        let length = if focused {
+            along
+        } else {
+            (PILL_IDLE * scale).round().max(2.0).min(along)
+        };
+        let (w, h) = if vertical { (width, length) } else { (length, height) };
+        let offset = v2((width - w) / 2.0, (height - h) / 2.0);
+        let radius = w.min(h) / 2.0;
+        self.geometry.SetSize(v2(w, h))?;
+        self.geometry.SetOffset(offset)?;
+        self.geometry.SetCornerRadius(v2(radius, radius))?;
+        self.shape
+            .SetFillBrush(if focused { &self.active } else { &self.idle })?;
+        Ok(())
+    }
+}
+const PILL_ACTIVE: f32 = 16.0;
+const PILL_IDLE: f32 = 6.0;
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color {
@@ -844,6 +893,9 @@ pub struct Scene {
     attention_theme: Theme,
     scale: f32,
     indicators: Vec<Option<ShapeVisual>>,
+    /// Filo only: the pill inside each indicator, resized on focus changes.
+    pills: Vec<Option<Pill>>,
+    vertical: bool,
     labels: Vec<Option<Label>>,
     remove_label: Option<Label>,
 }
@@ -912,7 +964,7 @@ impl Scene {
         let content = c.CreateContainerVisual()?;
         let children = content.Children()?;
         let (indicator_w, indicator_h) = if theme.filo {
-            ((14.0 * scale).round(), (2.5 * scale).round().max(2.0))
+            ((PILL_ACTIVE * scale).round(), (2.5 * scale).round().max(2.0))
         } else {
             let dot_size = (4.0 * scale).round();
             (dot_size, dot_size)
@@ -952,6 +1004,14 @@ impl Scene {
         let mut slots = Vec::with_capacity(layout.slots.len());
         let mut badges = Vec::with_capacity(layout.slots.len());
         let mut indicators = Vec::with_capacity(layout.slots.len());
+        let mut pills: Vec<Option<Pill>> = Vec::with_capacity(layout.slots.len());
+        let idle_color = if theme.light {
+            rgba(0, 0, 0, 120)
+        } else {
+            rgba(255, 255, 255, 140)
+        };
+        let active_brush: CompositionBrush = c.CreateColorBrushWithColor(theme.indicator)?.cast()?;
+        let idle_brush: CompositionBrush = c.CreateColorBrushWithColor(idle_color)?.cast()?;
         let mut labels = Vec::with_capacity(layout.slots.len());
         for (slot, item) in layout.slots.iter().zip(input.contents) {
             let visual = c.CreateSpriteVisual()?;
@@ -974,17 +1034,36 @@ impl Scene {
                 None => None,
             });
 
-            indicators.push(if item.running {
+            if item.running && theme.filo {
+                let geometry = c.CreateRoundedRectangleGeometry()?;
+                let shape = c.CreateSpriteShapeWithGeometry(&geometry)?;
+                let visual = c.CreateShapeVisual()?;
+                visual.SetSize(v2(ind_vis_w, ind_vis_h))?;
+                visual.Shapes()?.Append(&shape)?;
+                children.InsertAtTop(&visual)?;
+                let mut pill = Pill {
+                    geometry,
+                    shape,
+                    active: active_brush.clone(),
+                    idle: idle_brush.clone(),
+                    focused: true,
+                };
+                pill.set_focused(false, ind_vis_w, ind_vis_h, scale, frame.edge.is_vertical())?;
+                indicators.push(Some(visual));
+                pills.push(Some(pill));
+            } else if item.running {
                 let shape = c.CreateSpriteShapeWithGeometry(&indicator_geom)?;
                 shape.SetFillBrush(&dot_brush)?;
                 let visual = c.CreateShapeVisual()?;
                 visual.SetSize(v2(ind_vis_w, ind_vis_h))?;
                 visual.Shapes()?.Append(&shape)?;
                 children.InsertAtTop(&visual)?;
-                Some(visual)
+                indicators.push(Some(visual));
+                pills.push(None);
             } else {
-                None
-            });
+                indicators.push(None);
+                pills.push(None);
+            }
 
             labels.push(item.label.map(|label| Label::new(c, label)).transpose()?);
         }
@@ -1041,7 +1120,7 @@ impl Scene {
             let nr = nw.min(nh) / 2.0;
             notch_geom.SetCornerRadius(v2(nr, nr))?;
             let notch_shape = c.CreateSpriteShapeWithGeometry(&notch_geom)?;
-            notch_shape.SetFillBrush(&c.CreateColorBrushWithColor(FILO_ACCENT)?)?;
+            notch_shape.SetFillBrush(&c.CreateColorBrushWithColor(theme.indicator)?)?;
             let notch_vis = c.CreateShapeVisual()?;
             notch_vis.SetSize(v2(nw, nh))?;
             notch_vis.SetOffset(v3(
@@ -1083,9 +1162,27 @@ impl Scene {
             attention_theme: theme,
             scale,
             indicators,
+            pills,
+            vertical: frame.edge.is_vertical(),
             labels,
             remove_label,
         })
+    }
+
+    /// Marks which slots hold the active app: Filo draws its indicator as a
+    /// long accent pill there and a short neutral one elsewhere.
+    pub fn set_focused(&mut self, focused: &[bool]) -> Result<()> {
+        let (w, h) = if self.vertical {
+            (self.indicator_h, self.indicator_w)
+        } else {
+            (self.indicator_w, self.indicator_h)
+        };
+        for (pill, &on) in self.pills.iter_mut().zip(focused) {
+            if let Some(pill) = pill {
+                pill.set_focused(on, w, h, self.scale, self.vertical)?;
+            }
+        }
+        Ok(())
     }
 
     /// Changes only badge visuals: notifications never rebuild the layout or

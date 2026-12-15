@@ -103,6 +103,7 @@ pub(crate) mod network_glyph {
     pub const WIFI_FULL: char = '\u{E701}';
 }
 
+#[derive(Clone)]
 pub struct LabelBrush {
     pub brush: CompositionSurfaceBrush,
     pub width: f32,
@@ -823,7 +824,9 @@ impl Gfx {
         })
     }
 
-    /// Circular "✕" close button for preview thumbnails and notification banners.
+    /// Rounded-square "✕" close button (Fluent, 6 px radius at 22 px) for
+    /// preview thumbnails and notification banners: neutral at rest, Windows
+    /// red `#C42B1C` on hover.
     pub fn close_button_brush(
         &self,
         side: u32,
@@ -834,26 +837,32 @@ impl Gfx {
         self.draw(side, side, |dc| {
             let center = size / 2.0;
             let radius = (size / 2.0) - 1.0;
-            let ellipse = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: center,
-                    Y: center,
+            let corner = (size * 6.0 / 22.0).max(2.0);
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: size - 1.0,
+                    bottom: size - 1.0,
                 },
-                radiusX: radius,
-                radiusY: radius,
+                radiusX: corner,
+                radiusY: corner,
             };
             // SAFETY: Direct2D drawing calls with valid brushes.
             unsafe {
                 let (bg_color, cross_color) = if hovered {
-                    // macOS traffic-light close button red when hovered
-                    (rgb(1.0, 0.37, 0.34, 1.0), rgb(1.0, 1.0, 1.0, 0.95))
+                    // Windows 11 close-button red.
+                    (
+                        rgb(196.0 / 255.0, 43.0 / 255.0, 28.0 / 255.0, 1.0),
+                        rgb(1.0, 1.0, 1.0, 1.0),
+                    )
                 } else if light {
                     (rgb(0.0, 0.0, 0.0, 0.22), rgb(1.0, 1.0, 1.0, 0.9))
                 } else {
                     (rgb(1.0, 1.0, 1.0, 0.22), rgb(1.0, 1.0, 1.0, 0.9))
                 };
                 let bg_brush = dc.CreateSolidColorBrush(&bg_color, None)?;
-                dc.FillEllipse(&ellipse, &bg_brush);
+                dc.FillRoundedRectangle(&body, &bg_brush);
 
                 let cross_brush = dc.CreateSolidColorBrush(&cross_color, None)?;
                 let arm = radius * 0.42;

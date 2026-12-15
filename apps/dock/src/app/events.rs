@@ -169,23 +169,51 @@ pub fn menu_bar_clicked(x: f32, y: f32) {
     });
 }
 
+/// Icons for the Alt+Tab list, built once when the switcher opens: the dock's
+/// drawn assets plus the apps hidden inside groups, which have no tile of
+/// their own.
 fn alt_tab_icons(
     app: &App,
+    windows: &[muelle_shell::tracker::TrackedWindow],
 ) -> std::collections::HashMap<String, windows::UI::Composition::CompositionSurfaceBrush> {
-    app.assets
+    let mut icons: std::collections::HashMap<_, _> = app
+        .assets
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), v.icon.clone()?)))
-        .collect()
+        .collect();
+    for window in windows {
+        if icons.contains_key(&window.app_id) {
+            continue;
+        }
+        if let Some(visual) = app.icons.peek(&window.app_id, "") {
+            if let Ok(brush) = app.gfx.icon_brush(&visual.icon, 48.min(visual.icon.width)) {
+                icons.insert(window.app_id.clone(), brush);
+            }
+        }
+    }
+    icons
 }
 
 pub fn alt_tab_step(delta: isize) {
     with_app("alt+tab paso", |app| {
-        let icons = alt_tab_icons(app);
         if let Some(view) = &mut app.alt_tab {
-            view.step(delta, &app.gfx, &icons)?;
+            view.step(delta, &app.gfx)?;
         } else {
+            // Windows rejects the first Tab press if a hover preview or a
+            // folded group is still on screen above the switcher.
+            app.close_preview();
+            app.close_group_view();
             let windows = app.tracker.list_with_workspaces(app.config.show_other_workspaces);
-            app.alt_tab = crate::alt_tab::AltTabView::show(&app.gfx, &windows, &icons, delta)?;
+            let icons = alt_tab_icons(app, &windows);
+            match crate::alt_tab::AltTabView::show(&app.gfx, &windows, icons, delta) {
+                Ok(view) => app.alt_tab = view,
+                Err(error) => {
+                    // Otherwise the keyboard hook would keep swallowing keys.
+                    crate::alt_tab::set_inactive();
+                    app.alt_tab = None;
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     });
@@ -229,9 +257,8 @@ pub fn alt_tab_close() {
 
 pub fn alt_tab_hover(x: i32, y: i32) {
     with_app("alt+tab hover", |app| {
-        let icons = alt_tab_icons(app);
         if let Some(view) = &mut app.alt_tab {
-            view.hover_point(x, y, &app.gfx, &icons)?;
+            view.hover_point(x, y, &app.gfx)?;
         }
         Ok(())
     });

@@ -629,6 +629,12 @@ impl GroupView {
         Ok(())
     }
 
+    /// The apps are still unfolding: the dock's frame loop (paced by
+    /// `DwmFlush`) redraws it each refresh instead of a coarse timer.
+    pub fn is_opening(&self) -> bool {
+        self.animated && self.drawn.is_none()
+    }
+
     /// Moves the apps along their opening animation and lights the one
     /// under the pointer.
     pub fn update(&mut self) -> Result<()> {
@@ -653,9 +659,13 @@ impl GroupView {
                 Some(self.hwnd),
                 TIMER,
                 if moving || self.pressed.is_some() {
+                    // While unfolding, the message loop paces frames with
+                    // DwmFlush (see `is_opening`); this is only a fallback.
                     6
                 } else {
-                    16
+                    // Settled: pointer moves reach `update` through
+                    // WM_MOUSEMOVE, so the timer only watches Esc and clicks.
+                    32
                 },
                 None,
             )

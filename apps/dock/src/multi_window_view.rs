@@ -52,6 +52,9 @@ const PREVIEW_INSET: f32 = 4.0;
 const CLOSE_BUTTON_GAP: f32 = 4.0;
 const OPEN_SECONDS: f32 = 0.12;
 const LEAVE_DELAY: Duration = Duration::from_millis(220);
+/// Timer period once the cards have settled: it only watches for leave, Esc
+/// and outside clicks.
+const SETTLED_TICK_MS: u32 = 33;
 
 /// Pure layout shared by rendering and hit testing, including negative-origin
 /// monitors. Overflow is paged instead of shrinking previews to unreadable sizes.
@@ -238,6 +241,9 @@ pub struct MultiWindowView {
     windows: Vec<isize>,
     layout: MultiWindowLayout,
     anchor: RECT,
+    /// The display the view opened on: layouts after a window closes must
+    /// fit it, not the previous popup's own rectangle.
+    screen: RECT,
     scale: f32,
     theme: Theme,
     page: usize,
@@ -316,6 +322,7 @@ impl MultiWindowView {
             layout: MultiWindowLayout::new(at.screen, at.icon, at.edge, scale, windows.len()),
             windows,
             anchor: at.icon,
+            screen: at.screen,
             scale,
             theme,
             page: 0,
@@ -425,6 +432,7 @@ impl MultiWindowView {
             layers.InsertAtTop(&header)?;
         }
         self.cards.clear();
+        let mut shared_close: Option<(u32, CompositionSurfaceBrush, CompositionSurfaceBrush)> = None;
         let shown =
             &self.windows[self.page..(self.page + self.layout.per_page).min(self.windows.len())];
         self.thumbnails.sync(shown);
@@ -502,8 +510,18 @@ impl MultiWindowView {
                 };
                 let btn_bounds = muelle_core::preview::close_button_bounds(card_rect, self.scale);
                 let btn_side = btn_bounds.visual.width as u32;
-                let normal_brush = gfx.close_button_brush(btn_side, false, self.theme.light)?;
-                let hover_brush = gfx.close_button_brush(btn_side, true, self.theme.light)?;
+                // Every card is the same size: two brushes serve them all.
+                let (normal_brush, hover_brush) = match &shared_close {
+                    Some((side, normal, hover)) if *side == btn_side => {
+                        (normal.clone(), hover.clone())
+                    }
+                    _ => {
+                        let normal = gfx.close_button_brush(btn_side, false, self.theme.light)?;
+                        let hover = gfx.close_button_brush(btn_side, true, self.theme.light)?;
+                        shared_close = Some((btn_side, normal.clone(), hover.clone()));
+                        (normal, hover)
+                    }
+                };
 
                 let btn_visual = c.CreateSpriteVisual()?;
                 btn_visual.SetBrush(&normal_brush)?;
@@ -600,10 +618,12 @@ impl MultiWindowView {
                 .SetOpacity(if hovered == Some(index) { 1.0 } else { 0.0 })?;
         }
         self.drawn = (progress >= 1.0).then_some(hovered);
-        // Keep hover feedback responsive at 165 Hz (~6 ms) while open;
-        // thumbnails are not updated again once settled.
+        // Fast while the cards fly in (the message loop paces that with
+        // DwmFlush); once settled the timer only checks for leave/Esc/clicks,
+        // as hover already arrives with WM_MOUSEMOVE.
+        let interval = if progress >= 1.0 { SETTLED_TICK_MS } else { 6 };
         unsafe {
-            SetTimer(Some(self.hwnd), TIMER, 6, None);
+            SetTimer(Some(self.hwnd), TIMER, interval, None);
         }
         Ok(())
     }
@@ -709,14 +729,8 @@ impl MultiWindowView {
         if self.page >= self.windows.len() {
             self.page = self.page.saturating_sub(self.layout.per_page);
         }
-        let screen = RECT {
-            left: self.layout.bounds.left,
-            top: self.layout.bounds.top,
-            right: self.layout.bounds.right,
-            bottom: self.layout.bounds.bottom,
-        };
         self.layout = MultiWindowLayout::new(
-            screen,
+            self.screen,
             self.anchor,
             self.layout.edge,
             self.scale,

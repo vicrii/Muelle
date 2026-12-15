@@ -464,6 +464,10 @@ fn activate_with(windows: &[isize], request_focus: impl FnOnce(HWND) -> bool) {
         // Restoration and focus are separate requests. A transient shell
         // flyout can reject activation, but must not leave the app minimized.
         if !request_focus(front) {
+            // `SetForegroundWindow` is refused when the caller does not own
+            // the foreground (the Alt+Tab switcher never takes it). The
+            // switcher's own entry point still works then, as native Alt+Tab.
+            SwitchToThisWindow(front, true);
             return;
         }
         // Foreground activation is asynchronous across input queues. Wait
