@@ -3,9 +3,9 @@
 use std::{
     env, fs,
     io::{Read, Seek, SeekFrom},
-    os::windows::process::CommandExt,
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -21,16 +21,21 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
     System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     },
+    System::Threading::WaitForSingleObject,
     UI::WindowsAndMessaging::PostMessageW,
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const REVEAL_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Longest a `--usage-worker` child may run before it is killed.
+const WORKER_DEADLINE: Duration = Duration::from_secs(25);
+/// Total time budget for probing Antigravity's local language servers.
+const ANTIGRAVITY_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
@@ -306,6 +311,39 @@ impl ActiveProviders {
     }
 }
 
+/// How long the process scan stays valid before a background rescan starts.
+const ACTIVE_CACHE_TTL: Duration = Duration::from_secs(4);
+
+static ACTIVE_CACHE: Mutex<Option<(Instant, ActiveProviders)>> = Mutex::new(None);
+static ACTIVE_SCANNING: AtomicBool = AtomicBool::new(false);
+
+/// `active_providers` for the UI thread: it returns the last scan at once and
+/// refreshes it on a worker thread when it is stale, so a window switch never
+/// waits for a process snapshot. Only the very first call scans in place.
+pub fn active_providers_cached() -> ActiveProviders {
+    let cached = *ACTIVE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((scanned, active)) = cached else {
+        let active = active_providers();
+        store_active(active);
+        return active;
+    };
+    if scanned.elapsed() >= ACTIVE_CACHE_TTL && !ACTIVE_SCANNING.swap(true, Ordering::AcqRel) {
+        thread::spawn(|| {
+            store_active(active_providers());
+            ACTIVE_SCANNING.store(false, Ordering::Release);
+        });
+    }
+    active
+}
+
+fn store_active(active: ActiveProviders) {
+    *ACTIVE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), active));
+}
+
 /// Only show a provider while its local client is running. A stored login by
 /// itself does not imply the client is in use.
 pub fn active_providers() -> ActiveProviders {
@@ -520,6 +558,7 @@ fn decode_logo(bytes: &[u8]) -> Option<IconImage> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
     Scheduled,
     Reveal,
@@ -594,7 +633,13 @@ impl Monitor {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
-        let active = active_providers();
+        let active = if reason == Refresh::Manual {
+            let active = active_providers();
+            store_active(active);
+            active
+        } else {
+            active_providers_cached()
+        };
         if !active.any() {
             self.running.store(false, Ordering::Release);
             self.mark_inactive();
@@ -652,17 +697,46 @@ fn fetch_in_child() -> Snapshot {
     let Ok(executable) = env::current_exe() else {
         return unavailable_snapshot();
     };
-    let Ok(output) = Command::new(executable)
+    let Ok(mut child) = Command::new(executable)
         .arg("--usage-worker")
         .creation_flags(0x0800_0000)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
         return unavailable_snapshot();
     };
-    if !output.status.success() {
+    // A reader thread drains stdout so a large snapshot never blocks the child
+    // while the deadline below runs.
+    let reader = child.stdout.take().map(|pipe| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    // SAFETY: The handle belongs to the live child until `wait` below.
+    let finished = unsafe {
+        WaitForSingleObject(
+            HANDLE(child.as_raw_handle()),
+            WORKER_DEADLINE.as_millis() as u32,
+        )
+    } == WAIT_OBJECT_0;
+    if !finished {
+        // Killing the child closes its pipe, which ends the reader thread.
+        let _ = child.kill();
+        let _ = child.wait();
         return unavailable_snapshot();
     }
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| unavailable_snapshot())
+    let status = child.wait();
+    let stdout = reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if !status.is_ok_and(|status| status.success()) {
+        return unavailable_snapshot();
+    }
+    serde_json::from_slice(&stdout).unwrap_or_else(|_| unavailable_snapshot())
 }
 
 impl Drop for Monitor {
@@ -1226,7 +1300,11 @@ fn fetch_antigravity() -> Option<ProviderUsage> {
         .danger_accept_invalid_certs(true)
         .build()
         .ok()?;
+    let started = Instant::now();
     for (_, path) in files.into_iter().take(8) {
+        if started.elapsed() >= ANTIGRAVITY_BUDGET {
+            break;
+        }
         let Ok(contents) = fs::read(path) else {
             continue;
         };
@@ -1251,6 +1329,9 @@ fn fetch_antigravity() -> Option<ProviderUsage> {
                 "GetUserStatus",
                 "GetCommandModelConfigs",
             ] {
+                if started.elapsed() >= ANTIGRAVITY_BUDGET {
+                    return None;
+                }
                 let endpoint = format!(
                     "{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
                 );
@@ -1579,21 +1660,22 @@ mod tests {
     #[test]
     fn reveal_refresh_requires_stale_active_data_and_respects_retry_interval() {
         let now = SystemTime::now();
+        let step = Duration::from_secs(1);
         let mut active = ActiveProviders::default();
         active.0[Provider::Codex as usize] = true;
         let mut snapshot = Snapshot::default();
         snapshot.providers[Provider::Claude as usize].fetched_at =
-            Some(now - Duration::from_secs(120));
-        let elapsed = Duration::from_secs(120);
+            Some(now - REVEAL_REFRESH_INTERVAL * 2);
+        let elapsed = REVEAL_REFRESH_INTERVAL + step * 60;
         assert!(!Refresh::Reveal.due(elapsed, &snapshot, active, now));
 
         snapshot.providers[Provider::Codex as usize].fetched_at =
-            Some(now - Duration::from_secs(59));
+            Some(now - (REVEAL_REFRESH_INTERVAL - step));
         assert!(!Refresh::Reveal.due(elapsed, &snapshot, active, now));
         snapshot.providers[Provider::Codex as usize].fetched_at =
-            Some(now - Duration::from_secs(61));
+            Some(now - (REVEAL_REFRESH_INTERVAL + step));
         assert!(Refresh::Reveal.due(elapsed, &snapshot, active, now));
-        assert!(!Refresh::Reveal.due(Duration::from_secs(59), &snapshot, active, now));
+        assert!(!Refresh::Reveal.due(REVEAL_REFRESH_INTERVAL - step, &snapshot, active, now));
         assert!(!Refresh::Scheduled.due(elapsed, &snapshot, active, now));
         assert!(Refresh::Manual.due(Duration::ZERO, &snapshot, active, now));
     }

@@ -21,6 +21,7 @@ pub(super) const TEXT: Strings = Strings {
     show_desktop: "إظهار سطح المكتب",
     task_manager: "مدير المهام",
     taskbar_settings: "إعدادات شريط المهام",
+    sound_settings: "إعدادات الصوت…",
     usage_title: "استخدام الذكاء الاصطناعي",
     usage_refresh: "تحديث",
     usage_refreshing: "جارٍ التحديث…",

@@ -135,7 +135,7 @@ pub(super) fn run_outside(outside: Outside) {
             if !items.is_empty() {
                 items.push(MenuItem::Separator);
             }
-            items.push(MenuItem::action(SETTINGS, "Configuración de sonido…"));
+            items.push(MenuItem::action(SETTINGS, text().sound_settings));
             let owner = main_window();
             with_app("abrir selector de audio", |app| {
                 app.menu_open = true;

@@ -12,7 +12,7 @@ use windows::{
         },
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, STGM_READ,
+            CoTaskMemFree, CoUninitialize, STGM_READ,
         },
     },
     core::{GUID, HRESULT, IUnknown, PCWSTR},
@@ -53,10 +53,44 @@ struct IPolicyConfigVtbl {
         unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT,
 }
 
+/// Pairs a successful `CoInitializeEx` (also `S_FALSE`, which counts too) with
+/// `CoUninitialize`. Declare it before any COM object: locals drop in reverse
+/// order, so the objects are released first.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        // SAFETY: Initializes COM for this thread; undone in `Drop` if it worked.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the successful `CoInitializeEx` of `init`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Releases a raw `IPolicyConfig` obtained from `QueryInterface`.
+struct PolicyConfig(*mut c_void);
+
+impl Drop for PolicyConfig {
+    fn drop(&mut self) {
+        // SAFETY: `0` holds one reference to a live `IPolicyConfig`.
+        unsafe {
+            let vtbl = &*(*(self.0 as *const *const IPolicyConfigVtbl));
+            (vtbl.release)(self.0);
+        }
+    }
+}
+
 pub fn list_output_devices() -> Vec<AudioDevice> {
     let mut devices = Vec::new();
+    let _com = ComGuard::init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -109,8 +143,8 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
 
 pub fn set_default_output_device(id: &str) -> bool {
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    let _com = ComGuard::init();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(unknown): Result<IUnknown, _> =
             CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
         else {
@@ -125,6 +159,7 @@ pub fn set_default_output_device(id: &str) -> bool {
         if hr.is_err() || raw.is_null() {
             return false;
         }
+        let policy = PolicyConfig(raw);
         let vtbl = &*(*(raw as *const *const IPolicyConfigVtbl));
         let mut ok = true;
         for role in [eConsole, eMultimedia, eCommunications] {
@@ -133,7 +168,7 @@ pub fn set_default_output_device(id: &str) -> bool {
                 ok = false;
             }
         }
-        (vtbl.release)(raw);
+        drop(policy);
         ok
     }
 }

@@ -34,6 +34,7 @@ pub(super) const TEXT: Strings = Strings {
     show_desktop: "Show &Desktop",
     task_manager: "Task &Manager",
     taskbar_settings: "&Taskbar settings",
+    sound_settings: "Sound settings…",
     usage_title: "AI usage",
     usage_refresh: "Refresh",
     usage_refreshing: "Refreshing…",

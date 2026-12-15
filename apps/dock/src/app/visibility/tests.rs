@@ -129,6 +129,7 @@ impl Fixture {
             preview_candidate: None,
             preview: None,
             group_view: None,
+            alt_tab: None,
             group_was_open: None,
             ghost: None,
             menu_open: false,

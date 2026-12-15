@@ -38,7 +38,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -67,17 +67,16 @@ use windows::{
             WinRT::Composition::ICompositorDesktopInterop,
         },
         UI::Input::KeyboardAndMouse::{
-            GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+            GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
         },
         UI::WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HHOOK,
-            HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSLLHOOKSTRUCT,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
+            IDC_ARROW, KillTimer, LoadCursorW,
             PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-            SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, SetWindowsHookExW,
-            UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-            WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
-            WM_XBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+            WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
@@ -119,6 +118,12 @@ const AUDIO_TICK: u32 = WM_APP + 33;
 const BLUETOOTH_CHANGED: u32 = WM_APP + 34;
 /// The compositor ended the announcement's 8 s; the number is its generation.
 const ALERT_DONE: u32 = WM_APP + 35;
+/// Focus the window that plays the current song. Posted by a click on the
+/// music panel so the window search and the focus request run after the app
+/// borrow is released (activating can pump messages for up to 100 ms).
+const FOCUS_MUSIC_WINDOW: u32 = WM_APP + 36;
+/// Title and artist of the song whose window `FOCUS_MUSIC_WINDOW` looks for.
+static MUSIC_TARGET: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 const VOLUME_TIMER: usize = 4;
 const PROGRESS_TIMER: usize = 5;
 /// The system monitor's samples (issue #64): every 2 s while it shows, and
@@ -143,6 +148,11 @@ const ACCESSORIES_CHANGED: u32 = WM_APP + 30;
 
 const CLOCK_TIMER: usize = 1;
 const POINTER_TIMER: usize = 2;
+/// Watches for a click outside the open island by polling the buttons: a
+/// low-level mouse hook would put every mouse event of Windows through this
+/// thread, and any pause here would freeze the system cursor.
+const OUTSIDE_CLICK_TIMER: usize = 9;
+const OUTSIDE_CLICK_MS: u32 = 16;
 const POINTER_CHECK_MS: u32 = 100;
 const ZONED_POINTER_CHECK_MS: u32 = 32;
 const HIDE_ANIMATION_TIMER: usize = 3;
@@ -190,8 +200,8 @@ static BLUETOOTH_TRIGGER_RIGHT: AtomicI32 = AtomicI32::new(0);
 static BAR_TOP: AtomicI32 = AtomicI32::new(0);
 static BAR_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static PANEL_BOTTOM: AtomicI32 = AtomicI32::new(0);
-/// The hook exists only while the island is expanded.
-static ISLAND_HOOK_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Whether a mouse button was down at the last outside-click poll.
+static OUTSIDE_BUTTON_WAS_DOWN: AtomicBool = AtomicBool::new(false);
 mod bluetooth_panel;
 
 /// Segoe Fluent Icons code points.
@@ -1040,6 +1050,20 @@ impl Drop for ExitAnimation {
     }
 }
 
+/// A system monitor label kept alive between samples, so a new reading swaps
+/// its brush instead of rebuilding the whole bar.
+struct MonitorSlot {
+    visual: SpriteVisual,
+    /// Which text it shows: one line of `Look::monitor`, or CPU and RAM joined.
+    text: MonitorText,
+}
+
+#[derive(Clone, Copy)]
+enum MonitorText {
+    Line(usize),
+    CpuRam,
+}
+
 #[derive(Default)]
 struct MonitorWidths {
     scale: f32,
@@ -1060,6 +1084,7 @@ pub struct MenuBar {
     /// Widest each monitor column has been at this scale: digits changing
     /// width must not shift the rest of the bar every two seconds.
     monitor_widths: MonitorWidths,
+    monitor_slots: Vec<MonitorSlot>,
     hwnd: HWND,
     _target: DesktopWindowTarget,
     /// Stable parent: content refreshes must not restart reveal animations.
@@ -1177,7 +1202,8 @@ pub struct MenuBar {
     triggers_span: Span,
     panel_span: Span,
     island_hits: Vec<IslandHit>,
-    outside_click_hook: Option<HHOOK>,
+    /// The outside-click poll timer runs while the island is expanded.
+    outside_click_poll: bool,
     /// Held for their callbacks; dropping them unsubscribes.
     _network: Option<NetworkWatch>,
     /// Hears when apps start or stop using the microphone or camera.
@@ -1226,6 +1252,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == PROGRESS_TIMER => app::menu_bar_progress_tick(),
         WM_TIMER if w.0 == MONITOR_TIMER => app::menu_bar_monitor_tick(),
         WM_TIMER if w.0 == USAGE_HOVER_TIMER => app::menu_bar_usage_hover(),
+        WM_TIMER if w.0 == OUTSIDE_CLICK_TIMER => poll_outside_click(hwnd),
         WM_CAPTURECHANGED => {
             // Avoid reentering the app borrow inside Set/ReleaseCapture.
             unsafe {
@@ -1241,6 +1268,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w.0 == HIDE_ANIMATION_TIMER => app::menu_bar_finish_hide(None),
         HIDE_ANIMATION_DONE => app::menu_bar_finish_hide(Some(w.0)),
         DISMISS_ISLAND => app::menu_bar_dismiss_island(),
+        FOCUS_MUSIC_WINDOW => focus_music_window(),
         REGISTRY_CHANGED => app::menu_bar_registry_changed(),
         ACCESSORIES_CHANGED => app::menu_bar_accessories_changed(),
         MEDIA_CHANGED => app::menu_bar_media_changed(),
@@ -1318,44 +1346,81 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     LRESULT(0)
 }
 
-unsafe extern "system" fn outside_click_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0
-        && matches!(
-            w.0 as u32,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        )
-    {
-        // SAFETY: Windows provides an MSLLHOOKSTRUCT for mouse hook actions.
-        let point = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
-        let in_triggers = point.y >= BAR_TOP.load(Ordering::Relaxed)
-            && point.y < TRIGGERS_BOTTOM.load(Ordering::Relaxed)
-            && point.x >= TRIGGERS_LEFT.load(Ordering::Relaxed)
-            && point.x < TRIGGERS_RIGHT.load(Ordering::Relaxed);
-        let in_panel = point.y >= BAR_BOTTOM.load(Ordering::Relaxed)
-            && point.y < PANEL_BOTTOM.load(Ordering::Relaxed)
-            && point.x >= PANEL_LEFT.load(Ordering::Relaxed)
-            && point.x < PANEL_RIGHT.load(Ordering::Relaxed);
-        let in_bluetooth = point.y >= BAR_TOP.load(Ordering::Relaxed)
-            && point.y < BAR_BOTTOM.load(Ordering::Relaxed)
-            && point.x >= BLUETOOTH_TRIGGER_LEFT.load(Ordering::Relaxed)
-            && point.x < BLUETOOTH_TRIGGER_RIGHT.load(Ordering::Relaxed);
-        if !in_triggers && !in_panel && !in_bluetooth {
-            let window = ISLAND_HOOK_WINDOW.load(Ordering::Relaxed);
-            if window != 0 {
-                // SAFETY: The window remains live until the hook is removed in Drop.
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(window as *mut _)),
-                        DISMISS_ISLAND,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+/// Finds the window playing the song (by title, then artist, then a known
+/// player) and brings it to the front. Runs outside the app borrow.
+fn focus_music_window() {
+    let Some((title, artist)) = MUSIC_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    let mut tracker = muelle_shell::tracker::WindowTracker::default();
+    let windows = tracker.list();
+    let title_l = title.to_ascii_lowercase();
+    let artist_l = artist.to_ascii_lowercase();
+    let target = windows
+        .iter()
+        .find(|w| {
+            let window_title = muelle_shell::tracker::title(w.hwnd).to_ascii_lowercase();
+            (!title_l.is_empty() && window_title.contains(&title_l))
+                || (!artist_l.is_empty() && window_title.contains(&artist_l))
+        })
+        .or_else(|| {
+            windows.iter().find(|w| {
+                let id = w.app_id.to_ascii_lowercase();
+                ["spotify", "chrome", "msedge", "firefox", "brave", "vlc"]
+                    .iter()
+                    .any(|player| id.contains(player))
+            })
+        })
+        .map(|w| w.hwnd);
+    if let Some(hwnd) = target {
+        launcher::activate(&[hwnd]);
+    }
+}
+
+/// Whether any mouse button is held down right now.
+fn any_mouse_button_down() -> bool {
+    // Left, right, middle and the two side buttons.
+    [0x01, 0x02, 0x04, 0x05, 0x06]
+        .into_iter()
+        // SAFETY: Reads the asynchronous state of a virtual key.
+        .any(|key| unsafe { GetAsyncKeyState(key) } < 0)
+}
+
+/// On a fresh button press outside the trigger, the panel and the Bluetooth
+/// trigger, asks the bar to close the island. The click is never consumed.
+fn poll_outside_click(hwnd: HWND) {
+    let down = any_mouse_button_down();
+    if !down || OUTSIDE_BUTTON_WAS_DOWN.swap(true, Ordering::Relaxed) {
+        OUTSIDE_BUTTON_WAS_DOWN.store(down, Ordering::Relaxed);
+        return;
+    }
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out parameter.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return;
+    }
+    let in_triggers = point.y >= BAR_TOP.load(Ordering::Relaxed)
+        && point.y < TRIGGERS_BOTTOM.load(Ordering::Relaxed)
+        && point.x >= TRIGGERS_LEFT.load(Ordering::Relaxed)
+        && point.x < TRIGGERS_RIGHT.load(Ordering::Relaxed);
+    let in_panel = point.y >= BAR_BOTTOM.load(Ordering::Relaxed)
+        && point.y < PANEL_BOTTOM.load(Ordering::Relaxed)
+        && point.x >= PANEL_LEFT.load(Ordering::Relaxed)
+        && point.x < PANEL_RIGHT.load(Ordering::Relaxed);
+    let in_bluetooth = point.y >= BAR_TOP.load(Ordering::Relaxed)
+        && point.y < BAR_BOTTOM.load(Ordering::Relaxed)
+        && point.x >= BLUETOOTH_TRIGGER_LEFT.load(Ordering::Relaxed)
+        && point.x < BLUETOOTH_TRIGGER_RIGHT.load(Ordering::Relaxed);
+    if !in_triggers && !in_panel && !in_bluetooth {
+        // SAFETY: Posting to our own live window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), DISMISS_ISLAND, WPARAM(0), LPARAM(0));
         }
     }
-    // SAFETY: Never consume the click; the target application must receive it.
-    unsafe { CallNextHookEx(None, code, w, l) }
 }
 
 pub(crate) fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -2006,6 +2071,7 @@ impl MenuBar {
             monitor: None,
             monitor_reading: muelle_shell::monitor::Reading::default(),
             monitor_widths: MonitorWidths::default(),
+            monitor_slots: Vec::new(),
             hwnd,
             _target: target,
             surface,
@@ -2088,7 +2154,7 @@ impl MenuBar {
             triggers_span: Span::default(),
             panel_span: Span::default(),
             island_hits: Vec::new(),
-            outside_click_hook: None,
+            outside_click_poll: false,
             bluetooth: bluetooth::Monitor::new(hwnd.0 as isize, BLUETOOTH_CHANGED).ok(),
             _network: NetworkWatch::new(hwnd.0 as isize, STATUS_CHANGED),
             privacy_watch: status::watch_privacy(hwnd.0 as isize, REGISTRY_CHANGED),
@@ -3140,25 +3206,21 @@ impl MenuBar {
     fn sync_outside_click_hook(&mut self) -> Result<()> {
         let needed =
             self.panel_span.width() > 0.0 && self.visible && (!self.auto_hide || self.revealed);
-        if needed && self.outside_click_hook.is_none() {
-            // SAFETY: This process owns the hook procedure and installs the hook
-            // only while the panel is visible.
-            let module = unsafe { GetModuleHandleW(None)? };
-            let hook = unsafe {
-                SetWindowsHookExW(
-                    WH_MOUSE_LL,
-                    Some(outside_click_proc),
-                    Some(module.into()),
-                    0,
-                )?
-            };
-            ISLAND_HOOK_WINDOW.store(self.hwnd.0 as isize, Ordering::Relaxed);
-            self.outside_click_hook = Some(hook);
-        } else if !needed && let Some(hook) = self.outside_click_hook {
-            // SAFETY: This hook was installed by this MenuBar.
-            unsafe { UnhookWindowsHookEx(hook)? };
-            self.outside_click_hook = None;
-            ISLAND_HOOK_WINDOW.store(0, Ordering::Relaxed);
+        if needed && !self.outside_click_poll {
+            // A press already in progress (the click that opened the panel)
+            // must not count as outside.
+            OUTSIDE_BUTTON_WAS_DOWN.store(any_mouse_button_down(), Ordering::Relaxed);
+            // SAFETY: A timer on our own window, stopped below or on drop.
+            unsafe {
+                SetTimer(Some(self.hwnd), OUTSIDE_CLICK_TIMER, OUTSIDE_CLICK_MS, None);
+            }
+            self.outside_click_poll = true;
+        } else if !needed && self.outside_click_poll {
+            // SAFETY: This timer was set by this MenuBar.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), OUTSIDE_CLICK_TIMER);
+            }
+            self.outside_click_poll = false;
         }
         Ok(())
     }
@@ -3371,32 +3433,14 @@ impl MenuBar {
         }
         if self.panel == Some(Island::Music) && y >= (self.bounds.bottom - self.bounds.top) as f32 {
             if let Some(track) = self.look.as_ref().and_then(|look| look.track.as_ref()) {
-                let mut wt = muelle_shell::tracker::WindowTracker::default();
-                let windows = wt.list();
-                let title_l = track.title.to_ascii_lowercase();
-                let artist_l = track.artist.to_ascii_lowercase();
-                let target = windows
-                    .iter()
-                    .find(|w| {
-                        let wt_title = muelle_shell::tracker::title(w.hwnd).to_ascii_lowercase();
-                        (!title_l.is_empty() && wt_title.contains(&title_l))
-                            || (!artist_l.is_empty() && wt_title.contains(&artist_l))
-                    })
-                    .or_else(|| {
-                        windows.iter().find(|w| {
-                            let id = w.app_id.to_ascii_lowercase();
-                            id.contains("spotify")
-                                || id.contains("chrome")
-                                || id.contains("msedge")
-                                || id.contains("firefox")
-                                || id.contains("brave")
-                                || id.contains("vlc")
-                        })
-                    })
-                    .map(|w| w.hwnd);
-                if let Some(hwnd) = target {
-                    self.dismiss_island(gfx)?;
-                    launcher::activate(&[hwnd]);
+                *MUSIC_TARGET
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((track.title.clone(), track.artist.clone()));
+                self.dismiss_island(gfx)?;
+                // SAFETY: Posting to our own live window.
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), FOCUS_MUSIC_WINDOW, WPARAM(0), LPARAM(0));
                 }
             }
             return Ok(());
@@ -3466,7 +3510,9 @@ impl MenuBar {
     }
 
     fn action_anchor(&self, x: f32, y: f32, target: Action) -> Option<POINT> {
-        if y < 0.0 || y >= (self.bounds.bottom - self.bounds.top) as f32 {
+        // In the zoned (ghost + bare) layout the zones of a hidden status side
+        // are kept from the last build and must not open menus.
+        if !self.status_shown() || y < 0.0 || y >= (self.bounds.bottom - self.bounds.top) as f32 {
             return None;
         }
         self.zones
@@ -3510,7 +3556,7 @@ impl MenuBar {
             return Ok(());
         };
         let active_providers = if self.usage.is_some() {
-            usage::active_providers()
+            usage::active_providers_cached()
         } else {
             ActiveProviders::default()
         };
@@ -3632,7 +3678,66 @@ impl MenuBar {
             return self.refresh(gfx);
         };
         look.monitor = self.monitor_lines();
+        if self.retint_monitor(gfx, &look)? {
+            self.look = Some(look);
+            return Ok(());
+        }
         self.apply_look(gfx, look)
+    }
+
+    /// Swaps the text of the retained monitor labels when the new reading
+    /// fits the widths already laid out. Returns false if the bar must be
+    /// rebuilt instead (nothing was changed then).
+    fn retint_monitor(&mut self, gfx: &Gfx, look: &Look) -> Result<bool> {
+        let (Some(old), Some(lines)) = (&self.look, &look.monitor) else {
+            return Ok(false);
+        };
+        // A halo is a second visual per label, and alerts or panels may
+        // depend on the clock: leave those to a full build.
+        if self.monitor_slots.is_empty()
+            || old.monitor.is_none()
+            || (look.widgets.bare && !look.zoned)
+            || self.look.as_ref().is_none_or(|old| {
+                let mut probe = old.clone();
+                probe.monitor.clone_from(&look.monitor);
+                &probe != look
+            })
+        {
+            return Ok(false);
+        }
+        let scale = look.scale;
+        let ink = if look.light { Ink::Dark } else { Ink::Light };
+        let mut brushes = Vec::with_capacity(self.monitor_slots.len());
+        for slot in &self.monitor_slots {
+            let (brush, allowed) = match slot.text {
+                MonitorText::CpuRam => (
+                    gfx.text_brush_sized(
+                        &format!("{} · {}", lines[0], lines[1]),
+                        scale,
+                        BARE_MONITOR_FONT_SIZE,
+                        false,
+                        ink,
+                    )?,
+                    self.monitor_widths.combined_cpu_ram,
+                ),
+                MonitorText::Line(index) => (
+                    gfx.text_brush_sized(&lines[index], scale, MONITOR_FONT, false, ink)?,
+                    self.monitor_widths.stacked[index / 2],
+                ),
+            };
+            if brush.width > allowed {
+                return Ok(false);
+            }
+            brushes.push(brush);
+        }
+        for (slot, brush) in self.monitor_slots.iter().zip(brushes) {
+            slot.visual.SetSize(Vector2 {
+                X: brush.width,
+                Y: brush.height,
+            })?;
+            slot.visual.SetBrush(&brush.brush)?;
+        }
+        Ok(true)
     }
 
     /// CPU and memory, then upload and download, as the bar shows them.
@@ -4393,6 +4498,7 @@ impl MenuBar {
         }
 
         // The system monitor (issue #64), left of the status icons.
+        self.monitor_slots.clear();
         if let Some(lines) = &look.monitor {
             // "Only the essentials" keeps CPU over memory, without speeds.
             let columns: &[usize] = if look.widgets.essentials {
@@ -4439,7 +4545,11 @@ impl MenuBar {
                     && let Some(brush) = &cpu_ram
                 {
                     left -= self.monitor_widths.combined_cpu_ram;
-                    place(&right_layers, brush, left)?;
+                    let visual = place(&right_layers, brush, left)?;
+                    self.monitor_slots.push(MonitorSlot {
+                        visual,
+                        text: MonitorText::CpuRam,
+                    });
                     continue;
                 }
                 left -= self.monitor_widths.stacked[column];
@@ -4467,6 +4577,10 @@ impl MenuBar {
                         add_halo(c, &right_layers, &brush.brush.cast()?, size, offset, look)?;
                     }
                     right_layers.InsertAtTop(&visual)?;
+                    self.monitor_slots.push(MonitorSlot {
+                        visual,
+                        text: MonitorText::Line(first_column * 2 + start + row),
+                    });
                 }
                 if column == 1 {
                     left -= px(MONITOR_COLUMN_GAP);
@@ -7007,12 +7121,11 @@ impl Drop for MenuBar {
         self.exit_animation = None;
         self.alert_clock = None;
         self.media = None;
-        ISLAND_HOOK_WINDOW.store(0, Ordering::Relaxed);
         edge_watch::set_menu_bar(None, None);
-        if let Some(hook) = self.outside_click_hook.take() {
-            // SAFETY: Do not leave a callback pointing at a destroyed window.
+        if self.outside_click_poll {
+            // SAFETY: The timer belongs to our window, which is destroyed below.
             unsafe {
-                let _ = UnhookWindowsHookEx(hook);
+                let _ = KillTimer(Some(self.hwnd), OUTSIDE_CLICK_TIMER);
             }
         }
         // Give the reserved strip back before the window goes away.
@@ -8902,7 +9015,7 @@ mod island_tests {
                     assert_eq!(root.Children()?.Count()?, empty_visuals + 4);
                     assert_eq!(bar.zones.len(), controls);
                     assert!(bar.island_hits.is_empty());
-                    assert!(bar.outside_click_hook.is_none());
+                    assert!(!bar.outside_click_poll);
                     assert_eq!(bar.panel, None);
                 }
             }
