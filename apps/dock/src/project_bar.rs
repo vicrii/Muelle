@@ -72,6 +72,7 @@ pub enum Project {
 
 impl Project {
     pub const TABS: [Self; 4] = [Self::Todo, Self::Codigo, Self::Clipping, Self::Sistema];
+    #[allow(dead_code)]
     pub const COLUMNS: [Self; 3] = [Self::Codigo, Self::Clipping, Self::Sistema];
 
     pub const fn label(self) -> &'static str {

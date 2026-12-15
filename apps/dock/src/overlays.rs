@@ -23,8 +23,25 @@ use windows::Win32::{
     },
 };
 
-/// Posted to the dock's window when an overlay changed.
+/// Posted to the dock's window when an overlay or progress bar changed.
 pub const OVERLAYS_CHANGED: u32 = WM_APP + 12;
+
+/// Taskbar progress state sent by an app via `ITaskbarList3::SetProgressState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressState {
+    Normal,
+    Indeterminate,
+    Paused,
+    Error,
+}
+
+/// Progress bar reported by an app's window on its taskbar button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaskProgress {
+    pub state: ProgressState,
+    /// Normalized 0.0..=1.0 completion ratio.
+    pub fraction: f32,
+}
 
 #[derive(Default)]
 struct State {
@@ -34,6 +51,8 @@ struct State {
     notify: Option<HWND>,
     /// Each window's overlay, by window handle.
     images: HashMap<isize, Rc<IconImage>>,
+    /// Each window's taskbar progress, by window handle.
+    progress: HashMap<isize, TaskProgress>,
 }
 
 thread_local! {
@@ -74,6 +93,7 @@ pub fn reclaim() {
 pub fn stop() {
     let window = STATE.with_borrow_mut(|state| {
         state.images.clear();
+        state.progress.clear();
         state.window.take()
     });
     if let Some(window) = window {
@@ -90,9 +110,26 @@ pub fn image_for(mut windows: impl Iterator<Item = isize>) -> Option<Rc<IconImag
     STATE.with_borrow(|state| windows.find_map(|hwnd| state.images.get(&hwnd).cloned()))
 }
 
-/// Drops the overlays of windows that are gone (handles are reused).
+/// The taskbar progress of the first of `windows` that reports one.
+pub fn progress_for(mut windows: impl Iterator<Item = isize>) -> Option<TaskProgress> {
+    STATE.with_borrow(|state| windows.find_map(|hwnd| state.progress.get(&hwnd).copied()))
+}
+
+/// Drops the overlays and progress of windows that are gone (handles are reused).
 pub fn retain(alive: impl Fn(isize) -> bool) {
-    STATE.with_borrow_mut(|state| state.images.retain(|&hwnd, _| alive(hwnd)));
+    STATE.with_borrow_mut(|state| {
+        state.images.retain(|&hwnd, _| alive(hwnd));
+        state.progress.retain(|&hwnd, _| alive(hwnd));
+    });
+}
+
+fn notify_changed(notify: Option<HWND>) {
+    if let Some(notify) = notify {
+        // SAFETY: Only a payload-free notification to our own window.
+        unsafe {
+            let _ = PostMessageW(Some(notify), OVERLAYS_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn set(hwnd: isize, image: Option<IconImage>) {
@@ -107,12 +144,75 @@ fn set(hwnd: isize, image: Option<IconImage>) {
         }
         state.notify
     });
-    if let Some(notify) = notify {
-        // SAFETY: Only a payload-free notification to our own window.
-        unsafe {
-            let _ = PostMessageW(Some(notify), OVERLAYS_CHANGED, WPARAM(0), LPARAM(0));
-        }
+    notify_changed(notify);
+}
+
+/// Converts the raw `lParam` from `ITaskbarList3::SetProgressValue` into `0.0..=1.0`.
+/// Windows sends values in `0..=65534` (`0xFFFE` = 100%) on modern builds,
+/// or `0..=100` in older/custom callers.
+fn decode_progress_value(raw: isize) -> f32 {
+    let v = raw.max(0) as u32;
+    if v <= 100 {
+        (v as f32 / 100.0).clamp(0.0, 1.0)
+    } else {
+        (v as f32 / 65534.0).clamp(0.0, 1.0)
     }
+}
+
+fn set_progress_value(hwnd: isize, raw: isize) {
+    let fraction = decode_progress_value(raw);
+    let notify = STATE.with_borrow_mut(|state| {
+        let entry = state.progress.entry(hwnd).or_insert(TaskProgress {
+            state: ProgressState::Normal,
+            fraction: 0.0,
+        });
+        if entry.state == ProgressState::Indeterminate {
+            entry.state = ProgressState::Normal;
+        }
+        if (entry.fraction - fraction).abs() < 0.005 {
+            return None;
+        }
+        entry.fraction = fraction;
+        state.notify
+    });
+    notify_changed(notify);
+}
+
+fn set_progress_state(hwnd: isize, flags: isize) {
+    const TBPF_NOPROGRESS: isize = 0x0;
+    const TBPF_INDETERMINATE: isize = 0x1;
+    const TBPF_NORMAL: isize = 0x2;
+    const TBPF_ERROR: isize = 0x4;
+    const TBPF_PAUSED: isize = 0x8;
+
+    let next = match flags {
+        TBPF_NOPROGRESS => None,
+        TBPF_INDETERMINATE => Some(ProgressState::Indeterminate),
+        TBPF_NORMAL => Some(ProgressState::Normal),
+        TBPF_ERROR => Some(ProgressState::Error),
+        TBPF_PAUSED => Some(ProgressState::Paused),
+        _ => return,
+    };
+    let notify = STATE.with_borrow_mut(|state| match next {
+        None => {
+            state.progress.remove(&hwnd)?;
+            state.notify
+        }
+        Some(new_state) => {
+            let prev = state.progress.get(&hwnd).copied();
+            let fraction = prev.map_or(0.0, |p| p.fraction);
+            let updated = TaskProgress {
+                state: new_state,
+                fraction,
+            };
+            if prev == Some(updated) {
+                return None;
+            }
+            state.progress.insert(hwnd, updated);
+            state.notify
+        }
+    });
+    notify_changed(notify);
 }
 
 fn create_window() -> Option<HWND> {
@@ -156,8 +256,16 @@ unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
         set(w.0 as isize, image);
         return LRESULT(0);
     }
+    if msg == taskband::SET_PROGRESS_VALUE {
+        set_progress_value(w.0 as isize, l.0);
+        return LRESULT(0);
+    }
+    if msg == taskband::SET_PROGRESS_STATE {
+        set_progress_state(w.0 as isize, l.0);
+        return LRESULT(0);
+    }
     if taskband::CALLS.contains(&msg) {
-        // Progress, thumbnail buttons, tabs: nothing shows them while the
+        // Thumbnail buttons, tabs, etc.: nothing shows them while the
         // taskbar is hidden. Answered with success.
         return LRESULT(0);
     }
@@ -180,6 +288,31 @@ mod tests {
             },
         },
     };
+
+    #[test]
+    fn progress_state_and_value_transitions() -> anyhow::Result<()> {
+        let hwnd = 0x1234_5678isize;
+        set_progress_value(hwnd, 50);
+        let p = progress_for(std::iter::once(hwnd))
+            .ok_or_else(|| anyhow::anyhow!("progress should be recorded"))?;
+        assert_eq!(p.state, ProgressState::Normal);
+        assert!((p.fraction - 0.5).abs() < 0.01);
+
+        set_progress_value(hwnd, 32767);
+        let p = progress_for(std::iter::once(hwnd))
+            .ok_or_else(|| anyhow::anyhow!("65534-scale progress"))?;
+        assert!((p.fraction - 0.5).abs() < 0.01);
+
+        set_progress_state(hwnd, 0x8); // TBPF_PAUSED
+        assert_eq!(
+            progress_for(std::iter::once(hwnd)).map(|p| p.state),
+            Some(ProgressState::Paused)
+        );
+
+        set_progress_state(hwnd, 0x0); // TBPF_NOPROGRESS
+        assert!(progress_for(std::iter::once(hwnd)).is_none());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "Points the live taskbar's calls at the dock for a moment and back"]

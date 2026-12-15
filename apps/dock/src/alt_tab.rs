@@ -19,7 +19,7 @@ use std::{
 use anyhow::Result;
 use muelle_shell::{
     icons::IconImage,
-    system::{primary_monitor, uses_light_theme},
+    system::primary_monitor,
     tracker::{self, TrackedWindow},
 };
 use windows::{
@@ -37,12 +37,13 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GetCursorPos, GetMessageW, HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT,
-                LLKHF_ALTDOWN, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW,
-                SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, SetWindowsHookExW, TranslateMessage,
-                UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
-                WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
-                WM_SYSKEYUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                GW_HWNDNEXT, GetCursorPos, GetMessageW, GetTopWindow, GetWindow, HHOOK,
+                HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_ALTDOWN, LoadCursorW,
+                MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SetTimer, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+                WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
                 WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
@@ -69,13 +70,15 @@ pub const MSG_CANCEL: u32 = WM_APP + 52;
 pub const MSG_JUMP: u32 = WM_APP + 53;
 pub const MSG_CLOSE: u32 = WM_APP + 54;
 
-const PANEL_W: f32 = 860.0;
-const PANEL_H: f32 = 440.0;
-const LIST_W: f32 = 300.0;
-const PAD: f32 = 12.0;
+const PANEL_W: f32 = 940.0;
+const PANEL_H: f32 = 480.0;
+const LIST_W: f32 = 290.0;
+const PAD: f32 = 10.0;
 const ROW_H: f32 = 44.0;
-const MAX_ROWS: usize = 9;
-const PREVIEW_HDR_H: f32 = 48.0;
+const VISIBLE_ROWS: usize = 10;
+const PREVIEW_HDR_H: f32 = 42.0;
+const REVEAL_TIMER: usize = 1;
+const REVEAL_DELAY_MS: u32 = 90;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -204,8 +207,12 @@ pub struct AltTabView {
     thumbnails: Thumbnails,
     entries: Vec<AltTabEntry>,
     selected: usize,
+    scroll: usize,
+    revealed: bool,
+    window_rect: RECT,
     scale: f32,
     light: bool,
+    list_content: Option<ContainerVisual>,
     highlight: Option<ContainerVisual>,
     preview_header: Option<ContainerVisual>,
     minimized_fallback: Option<ContainerVisual>,
@@ -237,9 +244,30 @@ impl Drop for AltTabView {
         self.thumbnails.sync(&[]);
         self.target = None;
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), REVEAL_TIMER);
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+/// Real Windows Z-order (topmost = 0) so Alt+Tab follows actual MRU order.
+fn z_order_ranks() -> HashMap<isize, usize> {
+    let mut ranks = HashMap::new();
+    let mut rank = 0usize;
+    unsafe {
+        let Ok(mut cur) = GetTopWindow(None) else {
+            return ranks;
+        };
+        while !cur.0.is_null() {
+            ranks.insert(cur.0 as isize, rank);
+            rank += 1;
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) => cur = next,
+                Err(_) => break,
+            }
+        }
+    }
+    ranks
 }
 
 impl AltTabView {
@@ -249,7 +277,12 @@ impl AltTabView {
         icons: HashMap<String, CompositionSurfaceBrush>,
         initial_delta: isize,
     ) -> Result<Option<Self>> {
+        let ranks = z_order_ranks();
         let mut ordered: Vec<&TrackedWindow> = windows.iter().collect();
+        ordered.sort_by_key(|w| {
+            let z = ranks.get(&w.hwnd).copied().unwrap_or(usize::MAX);
+            (w.minimized, z)
+        });
         let fg = tracker::foreground_window();
         if let Some(pos) = ordered.iter().position(|w| w.hwnd == fg) {
             let front = ordered.remove(pos);
@@ -271,7 +304,6 @@ impl AltTabView {
                     minimized: w.minimized,
                 })
             })
-            .take(MAX_ROWS)
             .collect();
 
         if entries.is_empty() {
@@ -304,7 +336,7 @@ impl AltTabView {
             ),
             |m| (m.screen, m.scale),
         );
-        let light = uses_light_theme();
+        let light = crate::appearance::light();
 
         let hwnd = unsafe {
             let instance = GetModuleHandleW(None)?;
@@ -355,10 +387,10 @@ impl AltTabView {
         let y = screen.top + (screen.bottom - screen.top - height) / 2;
 
         let px = |v: f32| (v * scale).round();
-        let preview_left = px(LIST_W + PAD + 4.0) as i32;
-        let preview_top = px(PAD + PREVIEW_HDR_H + 6.0) as i32;
-        let preview_right = width - px(PAD + 4.0) as i32;
-        let preview_bottom = height - px(PAD + 4.0) as i32;
+        let preview_left = px(LIST_W + PAD) as i32;
+        let preview_top = px(PAD + PREVIEW_HDR_H + 4.0) as i32;
+        let preview_right = width - px(PAD) as i32;
+        let preview_bottom = height - px(PAD) as i32;
 
         let headers = (0..entries.len()).map(|_| None).collect();
         // From here on the view owns the window (its `Drop` destroys it).
@@ -369,8 +401,17 @@ impl AltTabView {
             thumbnails: Thumbnails::new(hwnd),
             entries,
             selected,
+            scroll: 0,
+            revealed: false,
+            window_rect: RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
             scale,
             light,
+            list_content: None,
             highlight: None,
             preview_header: None,
             minimized_fallback: None,
@@ -387,19 +428,31 @@ impl AltTabView {
         };
 
         view.build_tree(gfx, width as f32, height as f32)?;
+        // Defer showing by 90 ms so a fast Alt+Tab ping-pong switches without flashing.
         unsafe {
+            SetTimer(Some(hwnd), REVEAL_TIMER, REVEAL_DELAY_MS, None);
+        }
+        Ok(Some(view))
+    }
+
+    pub fn reveal(&mut self, gfx: &Gfx) -> Result<()> {
+        if self.revealed {
+            return Ok(());
+        }
+        self.revealed = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), REVEAL_TIMER);
             let _ = SetWindowPos(
-                hwnd,
+                self.hwnd,
                 Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
+                self.window_rect.left,
+                self.window_rect.top,
+                self.window_rect.right - self.window_rect.left,
+                self.window_rect.bottom - self.window_rect.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        view.update_selection(gfx)?;
-        Ok(Some(view))
+        self.update_selection(gfx)
     }
 
     fn build_tree(&mut self, gfx: &Gfx, width: f32, height: f32) -> Result<()> {
@@ -448,6 +501,20 @@ impl AltTabView {
         })?)?;
         layers.InsertAtTop(&p_bg)?;
 
+        // Clipped list viewport so >10 windows scroll smoothly.
+        let list_vp = c.CreateContainerVisual()?;
+        let vp_w = px(LIST_W);
+        let vp_h = height - 2.0 * px(PAD);
+        list_vp.SetSize(v2(vp_w, vp_h))?;
+        list_vp.SetOffset(v3(0.0, px(PAD)))?;
+        let vp_clip = c.CreateInsetClip()?;
+        list_vp.SetClip(&vp_clip)?;
+        let list_content = c.CreateContainerVisual()?;
+        let list_children = list_content.Children()?;
+        list_vp.Children()?.InsertAtTop(&list_content)?;
+        layers.InsertAtTop(&list_vp)?;
+        self.list_content = Some(list_content);
+
         // Sliding selection highlight in the left list
         let row_w = px(LIST_W - 2.0 * PAD);
         let row_h = px(ROW_H - 4.0);
@@ -468,14 +535,14 @@ impl AltTabView {
         h_bar.SetOffset(v3(0.0, px(6.0)))?;
         h_bar.SetBrush(&c.CreateColorBrushWithColor(rgba(self.accent.R, self.accent.G, self.accent.B, 255))?)?;
         highlight.Children()?.InsertAtTop(&h_bar)?;
-        layers.InsertAtTop(&highlight)?;
+        list_children.InsertAtTop(&highlight)?;
         self.highlight = Some(highlight);
 
         // Left list rows (DirectWrite text + crisp icons)
         let ink_main = if self.light { Ink::Dark } else { Ink::Light };
         let icon_side = px(22.0).max(16.0) as u32;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let y = px(PAD) + idx as f32 * px(ROW_H);
+            let y = idx as f32 * px(ROW_H);
             let row_x = px(PAD);
 
             if let Some(brush) = self.icons.get(&entry.app_id) {
@@ -486,7 +553,7 @@ impl AltTabView {
                     y + (px(ROW_H - 4.0) - icon_side as f32) / 2.0,
                 ))?;
                 iv.SetBrush(brush)?;
-                layers.InsertAtTop(&iv)?;
+                list_children.InsertAtTop(&iv)?;
             }
 
             let text_left = row_x + px(12.0) + icon_side as f32 + px(10.0);
@@ -500,22 +567,22 @@ impl AltTabView {
                 if entry.minimized {
                     tv.SetOpacity(0.6)?;
                 }
-                layers.InsertAtTop(&tv)?;
+                list_children.InsertAtTop(&tv)?;
             }
 
-            if idx < 9 {
-                if let Ok(num) = gfx.text_brush_sized(&(idx + 1).to_string(), s, 10.5, true, ink_main)
-                {
-                    let nv = c.CreateSpriteVisual()?;
-                    nv.SetSize(v2(num.width, num.height))?;
-                    nv.SetOffset(v3(
-                        px(LIST_W - PAD) - num.width - px(10.0),
-                        y + (px(ROW_H - 4.0) - num.height) / 2.0,
-                    ))?;
-                    nv.SetBrush(&num.brush)?;
-                    nv.SetOpacity(0.45)?;
-                    layers.InsertAtTop(&nv)?;
-                }
+            if idx < 9
+                && let Ok(num) =
+                    gfx.text_brush_sized(&(idx + 1).to_string(), s, 10.5, true, ink_main)
+            {
+                let nv = c.CreateSpriteVisual()?;
+                nv.SetSize(v2(num.width, num.height))?;
+                nv.SetOffset(v3(
+                    px(LIST_W - PAD) - num.width - px(10.0),
+                    y + (px(ROW_H - 4.0) - num.height) / 2.0,
+                ))?;
+                nv.SetBrush(&num.brush)?;
+                nv.SetOpacity(0.45)?;
+                list_children.InsertAtTop(&nv)?;
             }
         }
 
@@ -548,8 +615,18 @@ impl AltTabView {
         let c = &gfx.compositor;
         let ink = if self.light { Ink::Dark } else { Ink::Light };
 
+        // Keep selected row inside the visible window.
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - VISIBLE_ROWS;
+        }
+        if let Some(list_content) = &self.list_content {
+            list_content.SetOffset(v3(0.0, -(self.scroll as f32 * px(ROW_H))))?;
+        }
+
         if let Some(highlight) = &self.highlight {
-            let target = v3(px(PAD), px(PAD) + self.selected as f32 * px(ROW_H));
+            let target = v3(px(PAD), self.selected as f32 * px(ROW_H));
             if self.highlight_placed {
                 // 90 ms on the compositor thread: the slide never waits for us.
                 let easing = c.CreateCubicBezierEasingFunction(v2(0.1, 0.9), v2(0.2, 1.0))?;
@@ -628,7 +705,12 @@ impl AltTabView {
         }
         let len = self.entries.len() as isize;
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
-        self.update_selection(gfx)
+        if !self.revealed {
+            self.reveal(gfx)?;
+        } else {
+            self.update_selection(gfx)?;
+        }
+        Ok(())
     }
 
     pub fn jump(&mut self, index: usize) -> Option<isize> {
@@ -671,7 +753,11 @@ impl AltTabView {
         if (x as f32) > px(LIST_W) || (y as f32) < px(PAD) {
             return None;
         }
-        let idx = ((y as f32 - px(PAD)) / px(ROW_H)) as usize;
+        let vis = ((y as f32 - px(PAD)) / px(ROW_H)) as usize;
+        if vis >= VISIBLE_ROWS {
+            return None;
+        }
+        let idx = self.scroll + vis;
         (idx < self.entries.len()).then_some(idx)
     }
 
@@ -694,6 +780,9 @@ unsafe extern "system" fn alt_tab_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wparam.0 == REVEAL_TIMER => {
+            crate::app::alt_tab_reveal();
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;

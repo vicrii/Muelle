@@ -185,10 +185,10 @@ fn alt_tab_icons(
         if icons.contains_key(&window.app_id) {
             continue;
         }
-        if let Some(visual) = app.icons.peek(&window.app_id, "") {
-            if let Ok(brush) = app.gfx.icon_brush(&visual.icon, 48.min(visual.icon.width)) {
-                icons.insert(window.app_id.clone(), brush);
-            }
+        if let Some(visual) = app.icons.peek(&window.app_id, "")
+            && let Ok(brush) = app.gfx.icon_brush(&visual.icon, 48.min(visual.icon.width))
+        {
+            icons.insert(window.app_id.clone(), brush);
         }
     }
     icons
@@ -280,6 +280,15 @@ pub fn alt_tab_close_at(x: i32, y: i32) {
     }
 }
 
+pub fn alt_tab_reveal() {
+    with_app("alt+tab mostrar", |app| {
+        if let Some(view) = &mut app.alt_tab {
+            view.reveal(&app.gfx)?;
+        }
+        Ok(())
+    });
+}
+
 pub fn alt_tab_hover(x: i32, y: i32) {
     with_app("alt+tab hover", |app| {
         if let Some(view) = &mut app.alt_tab {
@@ -331,10 +340,21 @@ pub fn menu_bar_volume_press(x: f32, y: f32) {
     });
 }
 
+pub fn menu_bar_middle_clicked(x: f32, y: f32) {
+    with_app("silenciar desde barra", |app| {
+        if let Some(bar) = &mut app.menubar
+            && bar.sound_switcher_anchor(x, y).is_some()
+        {
+            let _ = bar.toggle_system_mute(&app.gfx)?;
+        }
+        Ok(())
+    });
+}
+
 pub fn menu_bar_scrolled(point: POINT, delta: i16) -> bool {
-    with_app_value("desplazar uso de IA", |app| match &mut app.menubar {
+    with_app_value("desplazar barra superior", |app| match &mut app.menubar {
         Some(bar) => {
-            if bar.scroll_volume_at(&app.gfx, point, delta)? {
+            if bar.scroll_volume_at(&app.gfx, point, delta)? || bar.scroll_media_at(point, delta) {
                 Ok(true)
             } else {
                 bar.scroll_usage_at(point, delta)

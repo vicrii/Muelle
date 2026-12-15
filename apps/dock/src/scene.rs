@@ -18,9 +18,9 @@ use windows::{
     UI::{
         Color,
         Composition::{
-            CompositionBrush, CompositionColorSpace, CompositionRoundedRectangleGeometry,
-            CompositionSpriteShape, CompositionStretch, CompositionSurfaceBrush, ContainerVisual, ShapeVisual,
-            SpriteVisual, Visual,
+            CompositionBrush, CompositionColorBrush, CompositionColorSpace,
+            CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
+            CompositionSurfaceBrush, ContainerVisual, ShapeVisual, SpriteVisual, Visual,
         },
     },
     core::Interface,
@@ -474,6 +474,96 @@ impl Pill {
 const PILL_ACTIVE: f32 = 16.0;
 const PILL_IDLE: f32 = 6.0;
 
+/// 3 px taskbar progress bar drawn along the bottom edge of a dock icon
+/// when its app reports progress via `ITaskbarList3` (downloads, file copies).
+struct ProgressBar {
+    visual: ShapeVisual,
+    track: CompositionRoundedRectangleGeometry,
+    fill: CompositionRoundedRectangleGeometry,
+    fill_brush: CompositionColorBrush,
+    progress: crate::overlays::TaskProgress,
+}
+
+impl ProgressBar {
+    fn color_for(state: crate::overlays::ProgressState) -> Color {
+        use crate::overlays::ProgressState;
+        match state {
+            ProgressState::Normal => filo_accent(),
+            ProgressState::Indeterminate => {
+                let c = filo_accent();
+                rgba(c.R, c.G, c.B, 210)
+            }
+            ProgressState::Paused => rgba(245, 166, 35, 255),
+            ProgressState::Error => rgba(229, 72, 77, 255),
+        }
+    }
+
+    fn new(gfx: &Gfx, theme: Theme, progress: crate::overlays::TaskProgress) -> Result<Self> {
+        let c = &gfx.compositor;
+        let visual = c.CreateShapeVisual()?;
+        let track = c.CreateRoundedRectangleGeometry()?;
+        let track_shape = c.CreateSpriteShapeWithGeometry(&track)?;
+        let track_color = if theme.light {
+            rgba(0, 0, 0, 72)
+        } else {
+            rgba(0, 0, 0, 165)
+        };
+        let track_brush = c.CreateColorBrushWithColor(track_color)?;
+        track_shape.SetFillBrush(&track_brush)?;
+
+        let fill = c.CreateRoundedRectangleGeometry()?;
+        let fill_shape = c.CreateSpriteShapeWithGeometry(&fill)?;
+        let fill_brush = c.CreateColorBrushWithColor(Self::color_for(progress.state))?;
+        fill_shape.SetFillBrush(&fill_brush)?;
+
+        let shapes = visual.Shapes()?;
+        shapes.Append(&track_shape)?;
+        shapes.Append(&fill_shape)?;
+
+        Ok(Self {
+            visual,
+            track,
+            fill,
+            fill_brush,
+            progress,
+        })
+    }
+
+    fn update(&mut self, progress: crate::overlays::TaskProgress) -> Result<()> {
+        if self.progress.state != progress.state {
+            self.fill_brush
+                .SetColor(Self::color_for(progress.state))?;
+        }
+        self.progress = progress;
+        Ok(())
+    }
+
+    fn place(&self, icon: Rect, scale: f32, opacity: f32, snap: bool) -> Result<()> {
+        let fit = |value: f32| if snap { value.round() } else { value };
+        let bar_h = (3.0 * scale).round().max(2.0);
+        let bar_w = (icon.width * 0.80).round().max(8.0);
+        let bar_x = icon.x + (icon.width - bar_w) / 2.0;
+        let bar_y = icon.y + icon.height - bar_h - (2.0 * scale).round();
+        let r = bar_h / 2.0;
+
+        self.visual.SetSize(v2(fit(bar_w), fit(bar_h)))?;
+        self.visual.SetOffset(v3(fit(bar_x), fit(bar_y)))?;
+        self.visual.SetOpacity(opacity)?;
+
+        self.track.SetSize(v2(bar_w, bar_h))?;
+        self.track.SetCornerRadius(v2(r, r))?;
+
+        let (fill_x, fill_w) = match self.progress.state {
+            crate::overlays::ProgressState::Indeterminate => (bar_w * 0.25, bar_w * 0.50),
+            _ => (0.0, (bar_w * self.progress.fraction).max(bar_h).min(bar_w)),
+        };
+        self.fill.SetOffset(v2(fill_x, 0.0))?;
+        self.fill.SetSize(v2(fill_w, bar_h))?;
+        self.fill.SetCornerRadius(v2(r, r))?;
+        Ok(())
+    }
+}
+
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color {
         A: a,
@@ -890,6 +980,8 @@ pub struct Scene {
     /// Each app's own overlay icon, from its taskbar button, and the image
     /// it shows (see `overlays`).
     overlays: Vec<Option<(Rc<IconImage>, SpriteVisual)>>,
+    /// Each app's taskbar progress bar (3 px rounded bar along bottom of icon).
+    progress: Vec<Option<ProgressBar>>,
     attention_theme: Theme,
     scale: f32,
     indicators: Vec<Option<ShapeVisual>>,
@@ -1159,6 +1251,7 @@ impl Scene {
             badges,
             attention: (0..layout.slots.len()).map(|_| None).collect(),
             overlays: (0..layout.slots.len()).map(|_| None).collect(),
+            progress: (0..layout.slots.len()).map(|_| None).collect(),
             attention_theme: theme,
             scale,
             indicators,
@@ -1214,6 +1307,32 @@ impl Scene {
                 visual.SetBrush(&brush)?;
                 self.content.Children()?.InsertAtTop(&visual)?;
                 *slot = Some((image, visual));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_progress(
+        &mut self,
+        gfx: &Gfx,
+        items: impl Iterator<Item = Option<crate::overlays::TaskProgress>>,
+    ) -> Result<()> {
+        for (slot, next) in self.progress.iter_mut().zip(items) {
+            match (slot.as_mut(), next) {
+                (Some(bar), Some(progress)) => {
+                    bar.update(progress)?;
+                }
+                (None, Some(progress)) => {
+                    let bar = ProgressBar::new(gfx, self.attention_theme, progress)?;
+                    self.content.Children()?.InsertAtTop(&bar.visual)?;
+                    *slot = Some(bar);
+                }
+                (Some(_), None) => {
+                    if let Some(bar) = slot.take() {
+                        self.content.Children()?.Remove(&bar.visual)?;
+                    }
+                }
+                (None, None) => {}
             }
         }
         Ok(())
@@ -1352,6 +1471,25 @@ impl Scene {
                     1.0
                 })?;
             }
+            if let Some(Some(bar)) = self.progress.get(index) {
+                bar.place(
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    self.scale,
+                    if dragged.is_some_and(|drag| drag.ghost) {
+                        0.35
+                    } else if dragged.is_some_and(|drag| drag.removing) {
+                        0.55
+                    } else {
+                        1.0
+                    },
+                    snap,
+                )?;
+            }
             if let Some(Some(notice)) = self.attention.get(index) {
                 notice.place(
                     Rect {
@@ -1434,6 +1572,10 @@ impl Scene {
             if let Some(Some((_, overlay))) = index.and_then(|index| self.overlays.get(index)) {
                 children.Remove(overlay)?;
                 children.InsertAtTop(overlay)?;
+            }
+            if let Some(Some(bar)) = index.and_then(|index| self.progress.get(index)) {
+                children.Remove(&bar.visual)?;
+                children.InsertAtTop(&bar.visual)?;
             }
         }
         self.raised.set(index);

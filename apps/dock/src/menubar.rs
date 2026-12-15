@@ -74,8 +74,9 @@ use windows::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
             KillTimer, LoadCursorW, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassW,
             SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos,
-            WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-            WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSW,
+            WM_APP, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+            WNDCLASSW,
             WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
@@ -1228,6 +1229,11 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if !app::menu_bar_volume_release(Some(f32::from(y))) {
                 app::menu_bar_clicked(f32::from(x), f32::from(y));
             }
+        }
+        WM_MBUTTONUP => {
+            let x = (l.0 & 0xFFFF) as i16;
+            let y = (l.0 >> 16) as i16;
+            app::menu_bar_middle_clicked(f32::from(x), f32::from(y));
         }
         WM_MOUSEMOVE => {
             let x = (l.0 & 0xFFFF) as i16;
@@ -5668,6 +5674,36 @@ impl MenuBar {
         }
         self.audio_changed(gfx)?;
         Ok(true)
+    }
+
+    /// Wheel over the music title/bubble skips to previous/next track via SMTC.
+    pub fn scroll_media_at(&mut self, point: POINT, delta: i16) -> bool {
+        if delta == 0 || !self.visible || (self.auto_hide && !self.revealed) {
+            return false;
+        }
+        let (x, y) = (
+            (point.x - self.bounds.left) as f32,
+            (point.y - self.bounds.top) as f32,
+        );
+        let over_music = self
+            .island_hits
+            .iter()
+            .any(|hit| matches!(hit.action, IslandAction::Toggle(Island::Music)) && hit.at(x, y));
+        if !over_music {
+            return false;
+        }
+        if let Some(media) = &self.media
+            && let Some(track) = self.look.as_ref().and_then(|look| look.track.as_ref())
+        {
+            let ctrl = if delta > 0 {
+                MediaControl::Previous
+            } else {
+                MediaControl::Next
+            };
+            media.send(track, ctrl);
+            return true;
+        }
+        false
     }
 
     pub fn scroll_usage_at(&mut self, point: POINT, delta: i16) -> Result<bool> {

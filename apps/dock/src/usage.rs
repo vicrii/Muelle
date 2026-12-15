@@ -1700,6 +1700,7 @@ fn parse_claude(value: &Value) -> Vec<Window> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn parse_codex(value: &Value) -> Vec<Window> {
     ["primary_window", "secondary_window"]
         .into_iter()

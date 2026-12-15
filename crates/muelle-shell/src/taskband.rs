@@ -31,6 +31,12 @@ const PROPERTY: PCWSTR = w!("TaskbandHWND");
 /// a property left behind by a dock that died.
 pub const WINDOW_CLASS: PCWSTR = w!("MuelleTaskband");
 
+/// `ITaskbarList3::SetProgressValue`: the button's window in `wParam`, the
+/// progress value in `lParam`.
+pub const SET_PROGRESS_VALUE: u32 = WM_USER + 64;
+/// `ITaskbarList3::SetProgressState`: the button's window in `wParam`, the
+/// `TBPFLAG` state in `lParam`.
+pub const SET_PROGRESS_STATE: u32 = WM_USER + 65;
 /// `ITaskbarList3::SetOverlayIcon`: the button's window in `wParam`, the icon
 /// in `lParam` (null to remove it). The caller may destroy the icon once the
 /// message returns: copy it before.

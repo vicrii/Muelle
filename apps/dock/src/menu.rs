@@ -856,10 +856,10 @@ impl Popup {
 
     fn slider_set(&mut self, percent: u8) {
         if let Some(slider) = &mut self.slider
-            && percent != slider.value
+            && (percent != slider.value || slider.muted)
         {
             let result = (slider.handler)(SliderEvent::Set(percent));
-            slider.apply(result.unwrap_or((percent, slider.muted)));
+            slider.apply(result.unwrap_or((percent, false)));
         }
     }
 

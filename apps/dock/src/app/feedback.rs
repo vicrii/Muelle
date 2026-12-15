@@ -60,6 +60,31 @@ pub(super) fn entry_overlay(
     }
 }
 
+/// The taskbar progress bar an entry's app reports via `ITaskbarList3`, if any.
+pub(super) fn entry_progress(
+    windows: &[TrackedWindow],
+    entry: &Entry,
+) -> Option<crate::overlays::TaskProgress> {
+    let of_app = |id: &str| {
+        windows
+            .iter()
+            .filter(|window| window.app_id == id)
+            .map(|window| window.hwnd)
+            .collect::<Vec<_>>()
+    };
+    match entry.role {
+        Role::App => crate::overlays::progress_for(of_app(entry.id.as_deref()?).into_iter()),
+        Role::Group => entry
+            .members
+            .iter()
+            .find_map(|id| crate::overlays::progress_for(of_app(id).into_iter())),
+        Role::Window => {
+            crate::overlays::progress_for(entry.id.as_deref().and_then(window_of).into_iter())
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn entry_has_attention(
     attention: &Attention,
     windows: &[TrackedWindow],
@@ -554,10 +579,18 @@ impl App {
             .iter()
             .map(|entry| shown.then(|| entry_overlay(&self.windows, entry)).flatten())
             .collect();
+        let progress: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry_progress(&self.windows, entry))
+            .collect();
         if let Some(stage) = &mut self.stage {
             stage
                 .scene
                 .set_overlays(&self.gfx, overlays.iter().cloned())?;
+            stage
+                .scene
+                .set_progress(&self.gfx, progress.iter().copied())?;
             stage.scene.set_attention(
                 &self.gfx,
                 self.entries.iter().zip(&overlays).map(|(entry, overlay)| {
