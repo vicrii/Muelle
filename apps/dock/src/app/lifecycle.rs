@@ -435,6 +435,7 @@ pub fn run() -> Result<()> {
         })
     });
     APP.set(None);
+    crate::project_bar::stop();
     // SAFETY: Balances `OleInitialize` above, on the same thread.
     unsafe { OleUninitialize() };
     // Wait for taskbar takeover to finish before restoring it.
