@@ -91,6 +91,7 @@ impl Fixture {
             attention_enabled: false,
             assets: HashMap::new(),
             assets_for: (0.0, false, 0, DockEdge::Bottom),
+            asset_bank: HashMap::new(),
             placeholder: None,
             remove_label: None,
             config,

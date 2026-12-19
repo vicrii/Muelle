@@ -377,6 +377,9 @@ impl App {
         let emptied = self.bin_full && !full;
         self.bin_full = full;
         self.assets.remove(recycle_bin::PARSING_NAME);
+        for cached in self.asset_bank.values_mut() {
+            cached.assets.remove(recycle_bin::PARSING_NAME);
+        }
         self.refresh()?;
         // Emptied: a proud hop on the recycle bin itself.
         if emptied

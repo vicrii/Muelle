@@ -206,6 +206,7 @@ impl App {
             strings::set_language(config.language);
             // Labels are drawn text: redraw them in the new language.
             self.assets_for = (0.0, false, 0, DockEdge::Bottom);
+            self.asset_bank.clear();
         }
         // The dock and the menu bar key their looks on it: `refresh` redraws both.
         crate::appearance::set(config.appearance);

@@ -7,18 +7,42 @@ use muelle_shell::{icons::IconImage, recycle_bin, tracker};
 use crate::{assets::fallback_name, strings::text};
 
 use super::{
-    App, Asset, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS, preferences::explorer_id,
-    shorten, window_of,
+    App, Asset, AssetKey, CachedAssets, GROUP_LABEL_CHARS, Role, START_ID, WINDOW_TITLE_CHARS,
+    preferences::explorer_id, shorten, window_of,
 };
 
 impl App {
     /// `wanted` is the pixel side icons are drawn at: their magnified size.
     pub(super) fn prepare_assets(&mut self, wanted: u32, scale: f32, light: bool, edge: DockEdge) {
-        if self.assets_for != (scale, light, wanted, edge) {
-            self.assets.clear();
-            self.remove_label = None;
-            self.placeholder = None;
-            self.assets_for = (scale, light, wanted, edge);
+        let next = (scale, light, wanted, edge);
+        if self.assets_for != next {
+            let prev = self.assets_for;
+            if prev.0 > 0.0 && prev.1 == light && prev.3 == edge {
+                // Keep up to 4 DPI/size banks for multi-monitor setups; drop
+                // stale entries if theme or dock edge changed.
+                if self.asset_bank.len() >= 4 {
+                    self.asset_bank.clear();
+                }
+                self.asset_bank.insert(
+                    AssetKey::from_tuple(prev),
+                    CachedAssets {
+                        assets: std::mem::take(&mut self.assets),
+                        placeholder: self.placeholder.take(),
+                        remove_label: self.remove_label.take(),
+                    },
+                );
+            } else {
+                self.assets.clear();
+                self.asset_bank.clear();
+                self.remove_label = None;
+                self.placeholder = None;
+            }
+            if let Some(cached) = self.asset_bank.remove(&AssetKey::from_tuple(next)) {
+                self.assets = cached.assets;
+                self.placeholder = cached.placeholder;
+                self.remove_label = cached.remove_label;
+            }
+            self.assets_for = next;
         }
         if self.remove_label.is_none() {
             self.remove_label = self.gfx.label_brush(text().remove, scale, light, edge).ok();
@@ -176,6 +200,9 @@ impl App {
         for id in &loaded {
             self.assets.remove(id);
             self.names.remove(id);
+            for cached in self.asset_bank.values_mut() {
+                cached.assets.remove(id);
+            }
         }
         // A group's tile and label show its apps' icons and names.
         let groups: Vec<String> = self
@@ -186,6 +213,9 @@ impl App {
             .collect();
         for id in &groups {
             self.assets.remove(id);
+            for cached in self.asset_bank.values_mut() {
+                cached.assets.remove(id);
+            }
         }
         self.stage = None;
         self.refresh()?;

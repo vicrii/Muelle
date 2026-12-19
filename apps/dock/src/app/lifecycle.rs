@@ -240,6 +240,7 @@ pub fn run() -> Result<()> {
             attention_enabled: status::taskbar_badges_enabled(),
             assets: HashMap::new(),
             assets_for: (0.0, false, 0, DockEdge::Bottom),
+            asset_bank: HashMap::new(),
             placeholder: None,
             remove_label: None,
             config,

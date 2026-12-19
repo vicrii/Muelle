@@ -160,6 +160,10 @@ impl App {
             crate::recovery::graphics_error(&error);
             muelle_shell::log::line(&format!("actualización de la barra superior: {error:#}"));
         }
+        self.refresh_dock()
+    }
+
+    pub(super) fn refresh_dock(&mut self) -> Result<()> {
         let monitor = self
             .dock_monitor()
             .context("no se pudo consultar el monitor del dock")?;
@@ -421,6 +425,20 @@ impl App {
                     offsets,
                 })
         });
+        super::events::EXPECTED_DOCK_DPI.store(
+            (scale * 96.0).round() as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let monitor_switched = self
+            .stage
+            .as_ref()
+            .is_some_and(|previous| previous.key.screen != key.screen);
+        if monitor_switched {
+            // Hide before moving across DPI boundaries so DWM never stretches
+            // the old monitor's frame onto the new display for a frame.
+            let _ = place(self.visual, &window_zone, false);
+            let _ = place(self.input, &window_zone, false);
+        }
         self.target.SetRoot(&scene.root)?;
 
         let (enter, leave) = (px(ENTER_HALO), px(LEAVE_HALO));
@@ -471,9 +489,11 @@ impl App {
         self.sync_focus()?;
         self.update_smart_hiding()?;
         self.sync_badge_visuals()?;
+        // Render before placing/showing so the new scene already sits at its
+        // target slide offset (e.g. off-screen at slide=1.0 when switching displays).
+        self.render()?;
         self.place_windows()?;
         self.schedule_trim();
-        self.render()?;
         // Last: reserving space is a synchronous call to Explorer (40-60 ms
         // measured), and the dock is already on screen meanwhile.
         let automatic = self.config.hides_automatically()

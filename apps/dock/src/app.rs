@@ -672,6 +672,31 @@ struct ReorderMotion {
     offsets: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AssetKey {
+    scale_bits: u32,
+    light: bool,
+    wanted: u32,
+    edge: DockEdge,
+}
+
+impl AssetKey {
+    fn from_tuple((scale, light, wanted, edge): (f32, bool, u32, DockEdge)) -> Self {
+        Self {
+            scale_bits: scale.to_bits(),
+            light,
+            wanted,
+            edge,
+        }
+    }
+}
+
+struct CachedAssets {
+    assets: HashMap<String, Asset>,
+    placeholder: Option<CompositionSurfaceBrush>,
+    remove_label: Option<LabelBrush>,
+}
+
 pub(crate) struct App {
     visual: HWND,
     input: HWND,
@@ -707,6 +732,9 @@ pub(crate) struct App {
     /// Scale, theme, icon size and dock edge the assets were drawn for
     /// (labels point at their icon, so they depend on the edge).
     assets_for: (f32, bool, u32, DockEdge),
+    /// Per-monitor/DPI asset bank so moving the dock between displays with
+    /// different scales swaps cached brushes in O(1) without re-rasterizing.
+    asset_bank: HashMap<AssetKey, CachedAssets>,
     placeholder: Option<CompositionSurfaceBrush>,
     remove_label: Option<LabelBrush>,
     config: Config,

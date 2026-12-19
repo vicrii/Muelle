@@ -46,6 +46,10 @@ use super::{
 
 const BACKDROP_REFRESH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
 static BACKDROP_PENDING: AtomicBool = AtomicBool::new(false);
+/// Expected DPI of the dock window during monitor switches, checked without
+/// re-entering `APP` when `SetWindowPos` delivers `WM_DPICHANGED` synchronously.
+pub(super) static EXPECTED_DOCK_DPI: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 fn queue_backdrop_refresh(hwnd: HWND) {
     if hwnd.0.is_null() || BACKDROP_PENDING.swap(true, Ordering::Relaxed) {
@@ -750,6 +754,12 @@ pub(super) unsafe extern "system" fn wndproc(
             }
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if msg == WM_DPICHANGED {
+                let new_dpi = (w.0 & 0xFFFF) as u32;
+                if new_dpi != 0 && EXPECTED_DOCK_DPI.load(Ordering::Relaxed) == new_dpi {
+                    return LRESULT(0);
+                }
+            }
             if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
                 with_app("pantalla de la mascota", |app| {
                     app.stop_mascot();
