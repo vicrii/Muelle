@@ -523,7 +523,10 @@ impl FullscreenCandidate {
             && !is_task_switcher_class(&self.class)
             && !matches!(
                 self.class.as_str(),
-                "Shell_SecondaryTrayWnd" | "ForegroundStaging"
+                "Shell_SecondaryTrayWnd"
+                    | "ForegroundStaging"
+                    | "Shell_SystemDim"
+                    | "Shell_SystemDialog"
             )
             && !self.shell_input_host
             && !self.empty_frame_host
@@ -564,13 +567,20 @@ fn fullscreen_window(hwnd: HWND, own_pid: u32) -> FullscreenCandidate {
         }
         let own_process = pid == own_pid;
         let class = class_name(hwnd);
-        // The text input host can have a screen-sized backing window. Match
-        // the host executable too, since real UWP apps share the class.
+        // Windows 11 shell surfaces (Start menu, Search, Notifications,
+        // TextInputHost, LockApp, Snipping overlay) use a screen-sized
+        // Windows.UI.Core.CoreWindow. Match the host executable so real
+        // fullscreen UWP apps still hide the dock/bar.
         let shell_input_host = class == "Windows.UI.Core.CoreWindow"
             && process_image(pid).is_some_and(|image| {
                 let name = image.rsplit('\\').next().unwrap_or_default();
                 name.eq_ignore_ascii_case("explorer.exe")
                     || name.eq_ignore_ascii_case("TextInputHost.exe")
+                    || name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+                    || name.eq_ignore_ascii_case("SearchHost.exe")
+                    || name.eq_ignore_ascii_case("ShellExperienceHost.exe")
+                    || name.eq_ignore_ascii_case("LockApp.exe")
+                    || name.eq_ignore_ascii_case("ScreenClippingHost.exe")
             });
         let empty_frame_host =
             !own_process && class == FRAME_HOST_CLASS && GetWindowTextLengthW(hwnd) == 0;

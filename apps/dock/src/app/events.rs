@@ -753,6 +753,13 @@ pub(super) unsafe extern "system" fn wndproc(
             if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
                 with_app("pantalla de la mascota", |app| {
                     app.stop_mascot();
+                    if msg == WM_DISPLAYCHANGE {
+                        // A display was added, removed or moved: reset dock
+                        // monitor affinity and give secondary taskbar hiding
+                        // a full set of retries.
+                        app.dock_display = None;
+                        app.taskbar_attempts = 0;
+                    }
                     Ok(())
                 });
             }

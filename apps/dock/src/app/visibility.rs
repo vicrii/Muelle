@@ -323,6 +323,26 @@ impl App {
             .as_ref()
             .is_none_or(|stage| stage.key.screen != screen);
         if switched {
+            // Avoid accidentally yanking the dock to another monitor when the
+            // pointer brushes a screen corner while crossing between displays.
+            let corner_margin = 120;
+            let in_corner = match self.position() {
+                DockEdge::Bottom => {
+                    let span = screen.right - screen.left;
+                    span > corner_margin * 3
+                        && (point.x < screen.left + corner_margin
+                            || point.x > screen.right - corner_margin)
+                }
+                DockEdge::Left | DockEdge::Right => {
+                    let span = screen.bottom - screen.top;
+                    span > corner_margin * 3
+                        && (point.y < screen.top + corner_margin
+                            || point.y > screen.bottom - corner_margin)
+                }
+            };
+            if in_corner {
+                return Ok(());
+            }
             self.close_preview();
             self.stop_mascot();
             self.dock_display = Some(POINT {
@@ -358,22 +378,26 @@ impl App {
         let covered = !self.config.auto_hide
             && self.config.smart_hide
             && self.stage.as_ref().is_some_and(|stage| {
+                let dock_rect = stage.screen_rect(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: stage.layout.width,
+                    height: stage.layout.height,
+                });
                 let front = tracker::foreground_window();
-                if !self.windows.iter().any(|window| window.hwnd == front) {
-                    return false;
+                let front_overlaps = self.windows.iter().any(|window| window.hwnd == front)
+                    && tracker::visible_rect(front)
+                        .is_some_and(|rect| rects_overlap(dock_rect, rect));
+                if front_overlaps {
+                    return true;
                 }
-                // What shows of it: its invisible resize borders reaching
-                // into the dock must not hide it.
-                tracker::visible_rect(front).is_some_and(|rect| {
-                    rects_overlap(
-                        stage.screen_rect(Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: stage.layout.width,
-                            height: stage.layout.height,
-                        }),
-                        rect,
-                    )
+                // On multi-monitor setups, focusing a window on display A must
+                // not reveal the dock on top of a visible window on display B.
+                self.windows.iter().any(|window| {
+                    !window.minimized
+                        && window.hwnd != front
+                        && tracker::visible_rect(window.hwnd)
+                            .is_some_and(|rect| rects_overlap(dock_rect, rect))
                 })
             });
         if covered != self.smart_hidden {

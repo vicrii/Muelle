@@ -93,6 +93,13 @@ pub fn recover_existing() -> Result<()> {
     anyhow::bail!("Muelle aún está iniciándose o cerrándose; vuelve a abrirlo en unos segundos")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HealthTransition {
+    Steady,
+    Restore,
+    Recovered,
+}
+
 #[derive(Default)]
 struct Health {
     missed: u8,
@@ -100,18 +107,28 @@ struct Health {
 }
 
 impl Health {
+    #[cfg(test)]
     fn observe(&mut self, responsive: bool) -> bool {
+        self.observe_transition(responsive) == HealthTransition::Restore
+    }
+
+    fn observe_transition(&mut self, responsive: bool) -> HealthTransition {
         if responsive {
+            let was_restored = self.restored;
             self.missed = 0;
             self.restored = false;
-            return false;
+            return if was_restored {
+                HealthTransition::Recovered
+            } else {
+                HealthTransition::Steady
+            };
         }
         self.missed = self.missed.saturating_add(1);
         if self.missed >= MISSES_BEFORE_RESTORE && !self.restored {
             self.restored = true;
-            return true;
+            return HealthTransition::Restore;
         }
-        false
+        HealthTransition::Steady
     }
 }
 
@@ -226,15 +243,24 @@ fn watch(pid: u32, process: HANDLE, recovery: HANDLE) -> Result<bool> {
         if wait != WAIT_TIMEOUT {
             anyhow::bail!("el guardián no pudo esperar al dock: {wait:?}");
         }
-        if health.observe(ui_responds(pid)) {
-            muelle_shell::log::line(
-                "la interfaz dejó de responder; se restaura la barra de Windows",
-            );
-            // Keep monitoring this process. An unrelated hung app must not
-            // hold the guard in window enumeration while it repairs the shell.
-            taskbar::give_back_on_exit();
-            // Apps must not wait on a hung window for their overlay calls.
-            muelle_shell::taskband::restore_after_exit();
+        match health.observe_transition(ui_responds(pid)) {
+            HealthTransition::Restore => {
+                muelle_shell::log::line(
+                    "la interfaz dejó de responder; se restaura la barra de Windows",
+                );
+                // Keep monitoring this process. An unrelated hung app must not
+                // hold the guard in window enumeration while it repairs the shell.
+                taskbar::give_back_on_exit();
+                // Apps must not wait on a hung window for their overlay calls.
+                muelle_shell::taskband::restore_after_exit();
+            }
+            HealthTransition::Recovered => {
+                muelle_shell::log::line(
+                    "la interfaz volvió a responder; se oculta de nuevo la barra de Windows",
+                );
+                let _ = taskbar::take_over();
+            }
+            HealthTransition::Steady => {}
         }
     }
 }
@@ -454,5 +480,16 @@ mod tests {
             assert!(!health.observe(false));
         }
         assert!(health.observe(false));
+    }
+
+    #[test]
+    fn recovery_after_hang_signals_rehide_once() {
+        let mut health = Health::default();
+        for _ in 0..3 {
+            assert_eq!(health.observe_transition(false), HealthTransition::Steady);
+        }
+        assert_eq!(health.observe_transition(false), HealthTransition::Restore);
+        assert_eq!(health.observe_transition(true), HealthTransition::Recovered);
+        assert_eq!(health.observe_transition(true), HealthTransition::Steady);
     }
 }
